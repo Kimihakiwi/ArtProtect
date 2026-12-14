@@ -16,6 +16,11 @@ final class Journal implements AutoCloseable {
     static final String VALUES = "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?";
     static final String TABLE = "artprotect_events";
     private final String localUrl;
+    private final Path recoveryDirectory;
+    private Path retryFile;
+    private volatile int recoveryFiles;
+    private volatile long recovered;
+    private volatile long unresolvedAtStartup;
     private final Remote remote;
     private final int batchSize;
     private final int flushMs;
@@ -42,6 +47,7 @@ final class Journal implements AutoCloseable {
 
     Journal(Path file, Remote remote, int capacity, int batchSize, int flushMs, int mirrorMs, Logger logger) {
         this.localUrl = "jdbc:sqlite:" + file.toAbsolutePath();
+        this.recoveryDirectory=file.toAbsolutePath().resolveSibling("recovery");
         this.remote = remote;
         this.pending = new ArrayBlockingQueue<>(capacity);
         this.batchSize = batchSize;
@@ -57,6 +63,8 @@ final class Journal implements AutoCloseable {
                 if (closed) throw new IllegalStateException("Journal closed");
                 local = openLocal();
                 createLocal(local);
+                recover();
+                unresolvedAtStartup=countUnresolved(local);
                 ready = true;
                 writer.scheduleWithFixedDelay(this::flushSafely, flushMs, flushMs, TimeUnit.MILLISECONDS);
                 if (remote != null) replicator.scheduleWithFixedDelay(this::mirrorSafely, 0, mirrorMs, TimeUnit.MILLISECONDS);
@@ -104,6 +112,7 @@ final class Journal implements AutoCloseable {
             s.execute("CREATE INDEX IF NOT EXISTS ap_location ON " + TABLE + "(world_uuid,x,y,z,event_time)");
             s.execute("CREATE INDEX IF NOT EXISTS ap_actor ON " + TABLE + "(actor_id,event_time)");
             s.execute("CREATE INDEX IF NOT EXISTS ap_mirror ON " + TABLE + "(mirrored,seq)");
+            s.execute("CREATE INDEX IF NOT EXISTS ap_action ON " + TABLE + "(action_name,event_time)");
         }
     }
 
@@ -163,11 +172,24 @@ final class Journal implements AutoCloseable {
         }
     }
 
-    private void flush() throws SQLException {
+    private void recover() throws Exception {
+        List<Path> files=RecoveryBatch.files(recoveryDirectory);
+        recoveryFiles=files.size();
+        for(Path file:files){
+            List<AuditRecord> records=RecoveryBatch.load(file);
+            insert(local,records,false);
+            RecoveryBatch.remove(file);
+            recoveryFiles--;recovered+=records.size();
+        }
+    }
+
+    private void flush() throws Exception {
         if (retry.isEmpty()) pending.drainTo(retry, batchSize);
         retrySize = retry.size();
         if (retry.isEmpty()) return;
+        if(retryFile==null){retryFile=RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles++;}
         insert(local,retry,false);
+        RecoveryBatch.remove(retryFile);retryFile=null;recoveryFiles--;
         queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());
         retry.clear();
         retrySize = 0;
@@ -227,7 +249,9 @@ final class Journal implements AutoCloseable {
             writer.execute(()->{
                 try{
                     if(local==null||local.isClosed())throw new SQLException("Local journal unavailable");
+                    Path saved=RecoveryBatch.save(recoveryDirectory,copy);recoveryFiles++;
                     insert(local,copy,false);
+                    RecoveryBatch.remove(saved);recoveryFiles--;
                     lastLocalSave=System.currentTimeMillis();
                     result.complete(null);
                 }catch(Exception e){fail("Durable write",e);result.completeExceptionally(e);}
@@ -371,6 +395,73 @@ final class Journal implements AutoCloseable {
         }
     }
 
+    int recoveryFiles(){return recoveryFiles;}
+    long recovered(){return recovered;}
+    long unresolvedAtStartup(){return unresolvedAtStartup;}
+
+    private static final String UNRESOLVED=" FROM "+TABLE+" i WHERE i.action_name='repair_intent' AND NOT EXISTS (SELECT 1 FROM "+TABLE+" r WHERE r.node_id=i.node_id AND r.action_name IN ('repair','repair_sign','repair_skipped','repair_ack') AND (instr(char(10)||r.detail_data||char(10),char(10)||'intent='||i.event_id||char(10))>0))";
+    static long countUnresolved(Connection c)throws SQLException{
+        try(Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT COUNT(*)"+UNRESOLVED)){return r.next()?r.getLong(1):0;}
+    }
+    CompletableFuture<List<AuditRecord>> unresolved(){
+        if(!ready||closed||!requests.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Journal unavailable"));
+        CompletableFuture<List<AuditRecord>> result=new CompletableFuture<>();
+        try{writer.execute(()->{
+            try(Statement s=local.createStatement();ResultSet r=s.executeQuery("SELECT i.*"+UNRESOLVED+" ORDER BY i.seq DESC LIMIT 20")){
+                List<AuditRecord> rows=new ArrayList<>();while(r.next())rows.add(read(r));result.complete(List.copyOf(rows));
+            }catch(Exception e){result.completeExceptionally(e);}finally{requests.release();}
+        });}catch(RejectedExecutionException e){requests.release();result.completeExceptionally(e);}
+        return result;
+    }
+
+    CompletableFuture<Long> acknowledge(AuditRecord marker,String intent){
+        if(!ready||closed||!requests.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Journal unavailable"));
+        CompletableFuture<Long> result=new CompletableFuture<>();
+        try{writer.execute(()->{
+            try{
+                try(PreparedStatement s=local.prepareStatement("SELECT COUNT(*)"+UNRESOLVED+" AND i.event_id=? AND i.node_id=?")){
+                    s.setString(1,intent);s.setString(2,marker.node());
+                    try(ResultSet rows=s.executeQuery()){if(!rows.next()||rows.getLong(1)!=1)throw new SQLException("Intent is not unresolved on this node");}
+                }
+                Path saved=RecoveryBatch.save(recoveryDirectory,List.of(marker));recoveryFiles++;
+                insert(local,List.of(marker),false);RecoveryBatch.remove(saved);recoveryFiles--;
+                unresolvedAtStartup=countUnresolved(local);result.complete(unresolvedAtStartup);
+            }catch(Exception e){result.completeExceptionally(e);}finally{requests.release();}
+        });}catch(RejectedExecutionException e){requests.release();result.completeExceptionally(e);}
+        return result;
+    }
+
+    CompletableFuture<Long> retention(String node,long cutoff,boolean apply){
+        if(!ready||closed||!requests.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Journal unavailable"));
+        CompletableFuture<Long> result=new CompletableFuture<>();
+        try{writer.execute(()->{
+            try{result.complete(purge(local,node,cutoff,remote!=null,apply));}
+            catch(Exception e){result.completeExceptionally(e);}finally{requests.release();}
+        });}catch(RejectedExecutionException e){requests.release();result.completeExceptionally(e);}
+        return result;
+    }
+    static long purge(Connection c,String node,long cutoff,boolean mirror,boolean apply)throws SQLException{
+        String filter="node_id=? AND event_time<? AND action_name NOT LIKE 'repair%'"+(mirror?" AND mirrored=1":"");
+        String sql=apply?"DELETE FROM "+TABLE+" WHERE seq IN (SELECT seq FROM "+TABLE+" WHERE "+filter+" ORDER BY seq LIMIT 1000)":"SELECT COUNT(*) FROM "+TABLE+" WHERE "+filter;
+        try(PreparedStatement s=c.prepareStatement(sql)){
+            s.setString(1,node);s.setLong(2,cutoff);
+            if(apply)return s.executeUpdate();
+            try(ResultSet r=s.executeQuery()){return r.next()?r.getLong(1):0;}
+        }
+    }
+
+    private void preserveOnShutdown()throws Exception{
+        if(!retry.isEmpty()){
+            if(retryFile==null){retryFile=RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles++;}
+            queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());retry.clear();retrySize=0;
+        }
+        while(!pending.isEmpty()){
+            pending.drainTo(retry,batchSize);retrySize=retry.size();
+            RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles++;
+            queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());retry.clear();retrySize=0;
+        }
+    }
+
     Status status(){return new Status(ready&&!closed,mirrorHealthy,pending.size()+retrySize,remote==null?0:mirrorPending,lastLocalSave,lastMirrorSave,failures.get(),rejected.get());}
 
     private void fail(String operation,Exception e){
@@ -392,13 +483,14 @@ final class Journal implements AutoCloseable {
                 try{
                     if(local==null||local.isClosed()){local=openLocal();createLocal(local);}
                     while(!pending.isEmpty()||!retry.isEmpty())flush();
-                }catch(Exception e){fail("Shutdown flush",e);}
+                }catch(Exception e){fail("Shutdown flush",e);try{preserveOnShutdown();}catch(Exception spool){fail("Shutdown recovery file",spool);}}
                 finally{if(local!=null)try{local.close();}catch(SQLException e){fail("Shutdown close",e);}}
             });
             finish.get(10,TimeUnit.SECONDS);
         }catch(InterruptedException e){Thread.currentThread().interrupt();}
         catch(Exception e){fail("Shutdown",e);}
         finally{writer.shutdownNow();}
+        if(recoveryFiles>0)logger.warning("Recovery batches retained: "+recoveryFiles);
         if(!pending.isEmpty()||retrySize!=0)logger.severe("Unflushed ArtProtect audit records remain in memory.");
     }
 }

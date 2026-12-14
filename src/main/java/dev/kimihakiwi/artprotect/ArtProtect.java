@@ -27,7 +27,8 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private final AtomicLong captureErrors=new AtomicLong();
     private final AtomicLong lastCaptureWarning=new AtomicLong();
     private Set<String> groups=Set.of(),worlds=Set.of(),actors=Set.of(),materials=Set.of(),entities=Set.of(),actions=Set.of(),commands=Set.of(),repairMaterials=Set.of();
-    private boolean repairEnabled;
+    private boolean repairEnabled,signRepairEnabled,repairBlocked;
+    private int retentionDays;
     private volatile boolean operational;
 
     @Override public void onEnable(){
@@ -54,6 +55,8 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             materials=list("exclusions.materials");entities=list("exclusions.entities");
             actions=list("exclusions.actions");commands=list("exclusions.command-prefixes");
             repairMaterials=list("repair.materials");repairEnabled=getConfig().getBoolean("repair.enabled");
+            signRepairEnabled=getConfig().getBoolean("repair.sign-metadata");
+            retentionDays=bounded("storage.retention-days",0,3650);
             journal=new Journal(getDataFolder().toPath().resolve("journal.db"),remote,bounded("storage.max-pending",256,65536),
                 bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger());
         }catch(RuntimeException e){
@@ -68,6 +71,10 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 if(error!=null){getLogger().severe("ArtProtect journal could not start; audit listeners were not enabled.");getServer().getPluginManager().disablePlugin(this);return;}
                 operational=true;
                 repairs=new RepairEngine(this,journal);
+                if(journal.unresolvedAtStartup()>0)getLogger().warning("Incomplete repair intents detected: "+journal.unresolvedAtStartup()+". Repair blocked; use /ap intents.");
+                if(retentionDays>0)Bukkit.getScheduler().runTaskTimer(this,()->journal.retention(node,retentionCutoff(),true).whenComplete((count,failure)->{
+                    if(failure!=null)getLogger().warning("Local retention pass failed.");
+                }),1200L,1200L);
                 getServer().getPluginManager().registerEvents(new AuditListener(this),this);
                 getServer().getPluginManager().registerEvents(this,this);
                 api=new ArtProtectAPI(this);
@@ -151,13 +158,19 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         return journal.networkLookup(query);
     }
 
-    boolean external(AuditRecord record){
+    private boolean externalAllowed(AuditRecord record){
         if(!operational||!record.node().equals(node)||record.repairable())return false;
         if(!record.action().startsWith("external:")&&!record.action().equals("economy"))return false;
         if(record.action().equals("economy")&&!enabled("economy"))return false;
         if(actors.contains(normal(record.actorId()))||actors.contains(normal(record.actor()))||actions.contains(normal(record.action()))||
             worlds.contains(normal(record.worldName()))||worlds.contains(record.worldId())||materials.contains(material(record.target())))return false;
-        return journal.offer(record);
+        return true;
+    }
+
+    boolean external(AuditRecord record){return externalAllowed(record)&&journal.offer(record);}
+    CompletableFuture<Void> externalDurable(AuditRecord record){
+        if(!externalAllowed(record))return CompletableFuture.failedFuture(new IllegalArgumentException("External record rejected"));
+        return journal.persist(List.of(record));
     }
 
     @Override public void onDisable(){
@@ -171,12 +184,15 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     void invalidate(Location l){remember(l,"unverified");}
     boolean readyForRepair(){
         Journal.Status s=journal.status();
-        return operational&&repairEnabled&&s.ready()&&s.rejected()==0&&s.failures()==0&&captureErrors.get()==0
+        return operational&&repairEnabled&&!repairBlocked&&journal.unresolvedAtStartup()==0&&s.ready()&&s.rejected()==0&&s.failures()==0&&captureErrors.get()==0
             &&groups.contains("blocks")&&groups.contains("natural")&&worlds.isEmpty()&&actors.isEmpty()&&materials.isEmpty()&&actions.isEmpty();
     }
     boolean currentRecord(Location l,String id){return id.equals(latest.get(OriginTracker.Key.of(l)));}
     boolean canRepair(Player p){return p.isOnline()&&(p.hasPermission("artprotect.admin")||p.hasPermission("artprotect.repair"));}
     boolean isRepairEnabled(){return repairEnabled;}
+    boolean signRepairEnabled(){return signRepairEnabled;}
+    void blockRepairs(){repairBlocked=true;}
+    private long retentionCutoff(){return System.currentTimeMillis()-retentionDays*86_400_000L;}
     boolean allowed(Material m){return m.isAir()||Set.of("STONE","COBBLESTONE","DIRT","GRASS_BLOCK","NETHERRACK","DEEPSLATE","ANDESITE","DIORITE","GRANITE").contains(m.name())&&repairMaterials.contains(normal(m.name()));}
     private boolean permit(CommandSender s,String permission){
         if(s.hasPermission("artprotect.admin")||s.hasPermission("artprotect."+permission))return true;
@@ -210,7 +226,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         if(!operational&&!Set.of("help","stats","status").contains(sub)){sender.sendMessage("ArtProtect: journal not ready.");return true;}
         try{
             switch(sub){
-                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h]");
+                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h] | /ap intents | /ap ack-intent <uuid> confirm | /ap retention");
                 case "stats","status"->{
                     if(!permit(sender,"status"))return true;
                     if(journal==null){sender.sendMessage("ArtProtect: journal unavailable.");return true;}
@@ -227,6 +243,33 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     Journal.Status status=journal.status();
                     sender.sendMessage("ArtProtect: ready="+status.ready()+", memoryPending="+status.memoryPending()+", mirrorHealthy="+status.mirrorHealthy()+", mirrorPending="+status.mirrorPending());
                     sender.sendMessage("lastLocalSave="+status.lastLocalSave()+", lastMirrorSave="+status.lastMirrorSave()+", failures="+status.failures()+", rejected="+status.rejected()+", captureErrors="+captureErrors.get());
+                    sender.sendMessage("recoveryFiles="+journal.recoveryFiles()+", recovered="+journal.recovered()+", unresolvedAtStartup="+journal.unresolvedAtStartup()+", repairBlocked="+repairBlocked);
+                }
+                case "intents"->{
+                    if(!permit(sender,"repair"))return true;
+                    journal.unresolved().whenComplete((rows,failure)->sync(()->{
+                        if(failure!=null){error(sender);return;}
+                        sender.sendMessage("Unresolved repair intents (up to 20; never replay automatically):");show(sender,rows);
+                    }));
+                }
+                case "ack-intent"->{
+                    if(!permit(sender,"admin"))return true;
+                    if(args.length!=3||!args[2].equalsIgnoreCase("confirm"))throw new IllegalArgumentException("Usage: /ap ack-intent <uuid> confirm (only after manual world inspection)");
+                    if(journal.unresolvedAtStartup()==0){sender.sendMessage("No startup-blocking intent to acknowledge. Restart after inspecting a failed current-session repair.");return true;}
+                    String id=UUID.fromString(args[1]).toString();
+                    Actor operator=sender instanceof Player p?AuditListener.actor(p):Actor.natural("=console");
+                    AuditRecord marker=newRecord(operator,null,"repair_ack","MANUAL_REVIEW","","","intent="+id,false);
+                    journal.acknowledge(marker,id).whenComplete((remaining,failure)->sync(()->{
+                        if(failure!=null){error(sender);return;}
+                        sender.sendMessage("Intent acknowledged without changing the world. Remaining unresolved: "+remaining);
+                    }));
+                }
+                case "retention"->{
+                    if(!permit(sender,"admin"))return true;
+                    if(retentionDays==0){sender.sendMessage("Local retention disabled (storage.retention-days: 0).");return true;}
+                    journal.retention(node,retentionCutoff(),false).whenComplete((count,failure)->sync(()->{
+                        if(failure!=null)error(sender);else sender.sendMessage("Local retention eligible records: "+count+"; automatic batches of up to 1000 per minute. MySQL and repair evidence are retained.");
+                    }));
                 }
                 case "inspect","i"->{
                     if(!permit(sender,"inspect"))return true;
@@ -355,7 +398,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     }
 
     @Override public List<String> onTabComplete(CommandSender sender,Command command,String alias,String[] args){
-        if(args.length==1)return List.of("help","lookup","network","inspect","detail","stats","rollback","restore","undo","plan","apply","export").stream().filter(s->s.startsWith(normal(args[0]))).toList();
+        if(args.length==1)return List.of("help","lookup","network","inspect","detail","stats","rollback","restore","undo","plan","apply","export","intents","ack-intent","retention").stream().filter(s->s.startsWith(normal(args[0]))).toList();
         if(args.length>=2&&List.of("lookup","network","plan","export").contains(normal(args[0])))return List.of("u:","t:1h","r:10","r:#world","r:#global","r:#we","a:","i:","q:","w:","n:","p:1").stream().filter(s->s.startsWith(normal(args[args.length-1]))).toList();
         if(args.length==2&&args[0].equalsIgnoreCase("stats"))return List.of("db","activity");
         if(args.length==3&&List.of("rollback","restore","undo").contains(normal(args[0])))return List.of("confirm");

@@ -30,7 +30,7 @@ final class AuditListener implements Listener {
     private final Map<OriginTracker.Key,PendingInventory> inventories=new HashMap<>();
     private record PendingBlock(Location location,String before,String detail,Actor actor,String action){}
     private record PendingInventory(Inventory inventory,Location location,ItemStack[] before,Actor actor,String cause,String source){}
-    private record SpecialChange(Location location,String type,String before,Actor actor){}
+    private record SpecialChange(Location location,String type,String before,Actor actor,String signState){}
     private final Map<OriginTracker.Key,SpecialChange> special=new HashMap<>();
     private boolean blockTask,inventoryTask,specialTask;
 
@@ -198,6 +198,7 @@ final class AuditListener implements Listener {
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onSign(SignChangeEvent e){
         if(!plugin.enabled("blocks"))return;
+        watchSpecial(e.getBlock(),actor(e.getPlayer()));
         StringBuilder lines=new StringBuilder("side=").append(e.getSide().name());
         lines.append("\n---before---\n").append(blockDetail(e.getBlock().getState()));
         lines.append("\n---new-lines---");
@@ -212,13 +213,17 @@ final class AuditListener implements Listener {
         OriginTracker.Key key=OriginTracker.Key.of(b);
         SpecialChange previous=special.get(key);
         if(previous!=null){
-            if(!previous.actor().equals(a))special.put(key,new SpecialChange(previous.location(),previous.type(),previous.before(),Actor.natural("=mixed")));
+            if(!previous.actor().equals(a))special.put(key,new SpecialChange(previous.location(),previous.type(),previous.before(),Actor.natural("=mixed"),previous.signState()));
             return;
         }
         if(special.size()>=256){plugin.captureFailure(new IllegalStateException("Special block buffer full"));return;}
         String before=blockDetail(b.getState());
         if(before.equals("capture_failed"))return;
-        special.put(key,new SpecialChange(b.getLocation(),type,before,a));
+        String signState="";
+        if(b.getState() instanceof org.bukkit.block.Sign sign){
+            try{signState=SignState.capture(sign);}catch(Exception|LinkageError e){plugin.captureFailure(e);signState="";}
+        }
+        special.put(key,new SpecialChange(b.getLocation(),type,before,a,signState));
         if(!specialTask){specialTask=true;Bukkit.getScheduler().runTask(plugin,this::finishSpecial);}
     }
     private void finishSpecial(){
@@ -230,8 +235,19 @@ final class AuditListener implements Listener {
             Block b=l.getBlock();
             if(!b.getType().name().equals(change.type()))continue;
             String after=blockDetail(b.getState());
-            if(!after.equals("capture_failed")&&!after.equals(change.before()))
+            if(!change.signState().isEmpty()&&b.getState() instanceof org.bukkit.block.Sign sign){
+                try{
+                    String current=SignState.capture(sign);
+                    if(!current.equals(change.signState())&&SignState.compatible(current,change.signState())){
+                        plugin.log("blocks",change.actor(),l,"sign_state",change.type(),change.signState(),current,"Verified sign state change",true);
+                        continue;
+                    }
+                }catch(Exception|LinkageError e){plugin.captureFailure(e);plugin.invalidate(l);}
+            }
+            if(!after.equals("capture_failed")&&!after.equals(change.before())){
+                plugin.invalidate(l);
                 plugin.log("blocks",change.actor(),l,"special_block_change",change.type(),"","","---before---\n"+change.before()+"\n---after---\n"+after,false);
+            }
         }
     }
 
@@ -279,12 +295,15 @@ final class AuditListener implements Listener {
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onMove(InventoryMoveItemEvent e){
         if(!plugin.enabled("automatic-transfer")||!plugin.enabled("containers"))return;
-        Location l=e.getSource().getLocation(),initiator=e.getInitiator().getLocation();
-        if(l==null||initiator==null||l.getWorld()==null||initiator.getWorld()==null)return;
+        Location l=e.getSource().getLocation(),initiator=e.getInitiator().getLocation(),destination=e.getDestination().getLocation();
+        if(l==null||initiator==null||destination==null||l.getWorld()==null||initiator.getWorld()==null||destination.getWorld()==null)return;
         String type=initiator.getBlock().getType().name().toLowerCase(Locale.ROOT);
+        plugin.log("automatic-transfer",Actor.natural("="+type),destination,"transfer_attempt",e.getItem().getType().name(),"","",
+            detail(()->"from="+position(l)+"\nto="+position(destination)+"\ninitiator="+position(initiator)+"\nrequested="+Snapshots.item(e.getItem())),false);
         watch(e.getDestination(),Actor.natural("="+type),"automatic",
             l.getWorld().getUID()+":"+l.getBlockX()+","+l.getBlockY()+","+l.getBlockZ());
     }
+    private static String position(Location l){return l.getWorld().getUID()+":"+l.getBlockX()+","+l.getBlockY()+","+l.getBlockZ();}
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onHopperPickup(InventoryPickupItemEvent e){
         if(plugin.enabled("automatic-transfer")&&plugin.enabled("containers"))

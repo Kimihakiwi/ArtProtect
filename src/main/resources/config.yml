@@ -13,6 +13,7 @@ storage:
   batch-size: 256
   flush-ms: 250
   mirror-ms: 2000
+  retention-days: 0
 logs:
   blocks: true
   natural: true
@@ -37,4 +38,5 @@ exclusions:
   command-prefixes: [/login, /register, /l, /reg, /changepassword]
 repair:
   enabled: false
+  sign-metadata: false
   materials: [STONE, COBBLESTONE, DIRT, GRASS_BLOCK, NETHERRACK, DEEPSLATE, ANDESITE, DIORITE, GRANITE]
