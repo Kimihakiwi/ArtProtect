@@ -26,6 +26,7 @@ final class Journal implements AutoCloseable {
     private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "ArtProtect-journal"));
     private final ScheduledExecutorService replicator = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "ArtProtect-mirror"));
     private final Semaphore requests = new Semaphore(64);
+    private final Semaphore remoteRequests = new Semaphore(4);
     private final AtomicLong failures = new AtomicLong();
     private final AtomicLong rejected = new AtomicLong();
     private final AtomicLong queuedChars = new AtomicLong();
@@ -177,7 +178,11 @@ final class Journal implements AutoCloseable {
         if (closed || !ready) return;
         try {
             if(local==null||local.isClosed()){local=openLocal();createLocal(local);}
-            flush();
+            long deadline=System.nanoTime()+25_000_000L;
+            for(int i=0;i<8;i++){
+                flush();
+                if(pending.isEmpty()||System.nanoTime()>=deadline)break;
+            }
         } catch (Exception e) {
             fail("Local save",e);
             if(local!=null){try{local.close();}catch(SQLException closing){fail("Reconnect close",closing);}local=null;}
@@ -189,6 +194,47 @@ final class Journal implements AutoCloseable {
             r.getString("world_uuid"),r.getString("world_name"),r.getInt("x"),r.getInt("y"),r.getInt("z"),
             r.getString("actor_id"),r.getString("actor_name"),r.getString("action_name"),r.getString("target_name"),
             r.getString("before_data"),r.getString("after_data"),r.getString("detail_data"),r.getInt("repairable") != 0);
+    }
+
+    private Connection openRemote() throws Exception {
+        if(remote==null)throw new IllegalStateException("MySQL mirror is not configured");
+        Properties props=new Properties();
+        props.setProperty("user",remote.user());
+        props.setProperty("password",remote.password());
+        props.setProperty("connectTimeout","3000");
+        props.setProperty("socketTimeout","5000");
+        return openDriver("com.mysql.cj.jdbc.Driver",remote.url(),props);
+    }
+
+    CompletableFuture<List<AuditRecord>> networkLookup(AuditQuery q) {
+        if(remote==null||!ready||closed||!remoteRequests.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Network lookup unavailable"));
+        CompletableFuture<List<AuditRecord>> result=new CompletableFuture<>();
+        try {
+            replicator.execute(()->{
+                try(Connection c=openRemote()){result.complete(query(c,q));}
+                catch(Exception e){result.completeExceptionally(e);}
+                finally{remoteRequests.release();}
+            });
+        }catch(RejectedExecutionException e){remoteRequests.release();result.completeExceptionally(e);}
+        return result;
+    }
+
+    CompletableFuture<Void> persist(List<AuditRecord> records) {
+        List<AuditRecord> copy=List.copyOf(records);
+        if(!ready||closed||copy.isEmpty()||copy.size()>100||!requests.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Durable write unavailable"));
+        CompletableFuture<Void> result=new CompletableFuture<>();
+        try {
+            writer.execute(()->{
+                try{
+                    if(local==null||local.isClosed())throw new SQLException("Local journal unavailable");
+                    insert(local,copy,false);
+                    lastLocalSave=System.currentTimeMillis();
+                    result.complete(null);
+                }catch(Exception e){fail("Durable write",e);result.completeExceptionally(e);}
+                finally{requests.release();}
+            });
+        }catch(RejectedExecutionException e){requests.release();result.completeExceptionally(e);}
+        return result;
     }
 
     private void mirrorSafely() {
@@ -209,12 +255,7 @@ final class Journal implements AutoCloseable {
             try (Statement s = source.createStatement(); ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + TABLE + " WHERE mirrored=0")) {
                 if (r.next()) mirrorPending = r.getLong(1);
             }
-            Properties props = new Properties();
-            props.setProperty("user",remote.user());
-            props.setProperty("password",remote.password());
-            props.setProperty("connectTimeout","3000");
-            props.setProperty("socketTimeout","5000");
-            try (Connection target = openDriver("com.mysql.cj.jdbc.Driver",remote.url(),props)) {
+            try (Connection target = openRemote()) {
                 createRemote(target);
                 if (!batch.isEmpty()) {
                     insert(target,batch,true);
@@ -250,6 +291,46 @@ final class Journal implements AutoCloseable {
         return future;
     }
 
+    CompletableFuture<Path> export(AuditQuery q,Path directory) {
+        if(!ready||closed||!requests.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Export unavailable"));
+        CompletableFuture<Path> result=new CompletableFuture<>();
+        try{
+            writer.execute(()->{
+                Path file=null;
+                try{
+                    List<AuditRecord> rows=query(local,q);
+                    java.nio.file.Files.createDirectories(directory);
+                    file=directory.resolve("audit-"+UUID.randomUUID()+".jsonl");
+                    try(var output=java.nio.file.Files.newBufferedWriter(file,java.nio.charset.StandardCharsets.UTF_8,java.nio.file.StandardOpenOption.CREATE_NEW)){
+                        for(AuditRecord r:rows){output.write(AuditExport.json(r));output.newLine();}
+                    }
+                    result.complete(file);
+                }catch(Exception e){
+                    if(file!=null)try{java.nio.file.Files.deleteIfExists(file);}catch(java.io.IOException cleanup){e.addSuppressed(cleanup);}
+                    result.completeExceptionally(e);
+                }finally{requests.release();}
+            });
+        }catch(RejectedExecutionException e){requests.release();result.completeExceptionally(e);}
+        return result;
+    }
+
+    CompletableFuture<Map<String,Long>> activity(String node,long since) {
+        if(!ready||closed||!requests.tryAcquire())return CompletableFuture.failedFuture(new IllegalStateException("Statistics unavailable"));
+        CompletableFuture<Map<String,Long>> result=new CompletableFuture<>();
+        try{
+            writer.execute(()->{
+                try(PreparedStatement s=local.prepareStatement("SELECT action_name,COUNT(*) AS total FROM "+TABLE+" WHERE node_id=? AND event_time>=? GROUP BY action_name ORDER BY total DESC,action_name LIMIT 50")){
+                    s.setString(1,node);s.setLong(2,since);
+                    Map<String,Long> counts=new LinkedHashMap<>();
+                    try(ResultSet rows=s.executeQuery()){while(rows.next())counts.put(rows.getString(1),rows.getLong(2));}
+                    result.complete(Collections.unmodifiableMap(counts));
+                }catch(Exception e){result.completeExceptionally(e);}
+                finally{requests.release();}
+            });
+        }catch(RejectedExecutionException e){requests.release();result.completeExceptionally(e);}
+        return result;
+    }
+
     static List<AuditRecord> query(Connection c, AuditQuery q) throws SQLException {
         StringBuilder sql = new StringBuilder("SELECT ").append(FIELDS).append(" FROM ").append(TABLE).append(" WHERE event_time>=?");
         List<Object> params = new ArrayList<>();
@@ -260,6 +341,15 @@ final class Journal implements AutoCloseable {
         if(q.actor()!=null){sql.append(" AND (actor_id=? OR LOWER(actor_name)=?)");params.add(q.actor());params.add(q.actor().toLowerCase(Locale.ROOT));}
         if(q.action()!=null){sql.append(" AND action_name=?");params.add(q.action());}
         if(q.target()!=null){sql.append(" AND LOWER(target_name)=?");params.add(q.target().toLowerCase(Locale.ROOT));}
+        if(q.evidence()!=null){
+            sql.append(" AND LOWER(detail_data) LIKE ? ESCAPE '!'");
+            params.add("%"+q.evidence().toLowerCase(Locale.ROOT).replace("!","!!").replace("%","!%").replace("_","!_")+"%");
+        }
+        if(q.bounds()!=null){
+            AuditQuery.Bounds b=q.bounds();
+            sql.append(" AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ?");
+            params.addAll(List.of(b.minX(),b.maxX(),b.minY(),b.maxY(),b.minZ(),b.maxZ()));
+        }
         if(q.x()!=null){
             sql.append(" AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ?");
             for(int value:new int[]{q.x(),q.y(),q.z()}){params.add((long)value-q.radius());params.add((long)value+q.radius());}

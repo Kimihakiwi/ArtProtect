@@ -30,7 +30,9 @@ final class AuditListener implements Listener {
     private final Map<OriginTracker.Key,PendingInventory> inventories=new HashMap<>();
     private record PendingBlock(Location location,String before,String detail,Actor actor,String action){}
     private record PendingInventory(Inventory inventory,Location location,ItemStack[] before,Actor actor,String cause,String source){}
-    private boolean blockTask,inventoryTask;
+    private record SpecialChange(Location location,String type,String before,Actor actor){}
+    private final Map<OriginTracker.Key,SpecialChange> special=new HashMap<>();
+    private boolean blockTask,inventoryTask,specialTask;
 
     AuditListener(ArtProtect plugin){this.plugin=plugin;}
     static Actor actor(Entity entity){
@@ -58,6 +60,7 @@ final class AuditListener implements Listener {
     private void observe(Block block,Actor source,String action){
         if(!plugin.enabled("natural"))return;
         Location location=block.getLocation();
+        plugin.invalidate(location);
         OriginTracker.Key key=OriginTracker.Key.of(location);
         PendingBlock prev=naturalChanges.get(key);
         if(prev!=null){
@@ -92,9 +95,17 @@ final class AuditListener implements Listener {
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onPlace(BlockPlaceEvent e){
+        if(!e.canBuild())return;
         Block placed=e.getBlockPlaced();
-        fire.remove(placed);fluid.remove(placed);
-        block("blocks",actor(e.getPlayer()),e.getBlockReplacedState(),placed.getState(),"block_place");
+        if(e instanceof BlockMultiPlaceEvent multi){
+            for(BlockState old:multi.getReplacedBlockStates()){
+                Block b=old.getBlock();fire.remove(b);fluid.remove(b);
+                block("blocks",actor(e.getPlayer()),old,b.getState(),"block_multi_place");
+            }
+        }else{
+            fire.remove(placed);fluid.remove(placed);
+            block("blocks",actor(e.getPlayer()),e.getBlockReplacedState(),placed.getState(),"block_place");
+        }
         if(fireType(placed.getType()))fire.put(placed,actor(e.getPlayer()));
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
@@ -158,6 +169,20 @@ final class AuditListener implements Listener {
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onGrow(BlockGrowEvent e){block("natural",Actor.natural("=growth"),e.getBlock().getState(),e.getNewState(),"block_grow");}
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onPistonExtend(BlockPistonExtendEvent e){
+        Actor a=Actor.natural("=piston");
+        observe(e.getBlock(),a,"piston_move");
+        observe(e.getBlock().getRelative(e.getDirection()),a,"piston_move");
+        for(Block b:e.getBlocks()){observe(b,a,"piston_move");observe(b.getRelative(e.getDirection()),a,"piston_move");}
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onPistonRetract(BlockPistonRetractEvent e){
+        Actor a=Actor.natural("=piston");
+        observe(e.getBlock(),a,"piston_move");
+        observe(e.getBlock().getRelative(e.getDirection()),a,"piston_move");
+        for(Block b:e.getBlocks()){observe(b,a,"piston_move");observe(b.getRelative(e.getDirection().getOppositeFace()),a,"piston_move");observe(b.getRelative(e.getDirection()),a,"piston_move");}
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onEntityBlock(EntityChangeBlockEvent e){observe(e.getBlock(),actor(e.getEntity()),"entity_block_change");}
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onEntityExplode(EntityExplodeEvent e){
@@ -172,9 +197,42 @@ final class AuditListener implements Listener {
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onSign(SignChangeEvent e){
-        StringBuilder lines=new StringBuilder(e.getSide().name());
+        if(!plugin.enabled("blocks"))return;
+        StringBuilder lines=new StringBuilder("side=").append(e.getSide().name());
+        lines.append("\n---before---\n").append(blockDetail(e.getBlock().getState()));
+        lines.append("\n---new-lines---");
         for(var line:e.lines())lines.append('\n').append(MiniMessage.miniMessage().serialize(line));
         plugin.log("blocks",actor(e.getPlayer()),e.getBlock().getLocation(),"sign_change",e.getBlock().getType().name(),"","",lines.toString(),false);
+    }
+
+    private void watchSpecial(Block b,Actor a){
+        if(!plugin.enabled("blocks"))return;
+        String type=b.getType().name();
+        if(!type.endsWith("_SIGN")&&!Set.of("DECORATED_POT","CHISELED_BOOKSHELF","LECTERN","JUKEBOX","CRAFTER").contains(type))return;
+        OriginTracker.Key key=OriginTracker.Key.of(b);
+        SpecialChange previous=special.get(key);
+        if(previous!=null){
+            if(!previous.actor().equals(a))special.put(key,new SpecialChange(previous.location(),previous.type(),previous.before(),Actor.natural("=mixed")));
+            return;
+        }
+        if(special.size()>=256){plugin.captureFailure(new IllegalStateException("Special block buffer full"));return;}
+        String before=blockDetail(b.getState());
+        if(before.equals("capture_failed"))return;
+        special.put(key,new SpecialChange(b.getLocation(),type,before,a));
+        if(!specialTask){specialTask=true;Bukkit.getScheduler().runTask(plugin,this::finishSpecial);}
+    }
+    private void finishSpecial(){
+        specialTask=false;
+        List<SpecialChange> changes=new ArrayList<>(special.values());special.clear();
+        for(SpecialChange change:changes){
+            Location l=change.location();
+            if(l.getWorld()==null||!l.getWorld().isChunkLoaded(l.getBlockX()>>4,l.getBlockZ()>>4))continue;
+            Block b=l.getBlock();
+            if(!b.getType().name().equals(change.type()))continue;
+            String after=blockDetail(b.getState());
+            if(!after.equals("capture_failed")&&!after.equals(change.before()))
+                plugin.log("blocks",change.actor(),l,"special_block_change",change.type(),"","","---before---\n"+change.before()+"\n---after---\n"+after,false);
+        }
     }
 
     private void watch(Inventory inv,Actor a,String cause,String source){
@@ -204,7 +262,7 @@ final class AuditListener implements Listener {
             try{after=Snapshots.copy(p.inventory());}
             catch(RuntimeException|LinkageError e){plugin.captureFailure(e);continue;}
             if(Snapshots.same(p.before(),after))continue;
-            String evidence=detail(()->"cause="+p.cause()+"\nsource="+p.source()+"\n---before---\n"+Snapshots.inventory(p.before())+"\n---after---\n"+Snapshots.inventory(after));
+            String evidence=detail(()->"cause="+p.cause()+"\nsource="+p.source()+"\n---net-delta---"+Snapshots.delta(p.before(),after)+"\n---before---\n"+Snapshots.inventory(p.before())+"\n---after---\n"+Snapshots.inventory(after));
             plugin.log("containers",p.actor(),l,"container_change",p.inventory().getType().name(),"","",evidence,false);
         }
     }
@@ -272,8 +330,10 @@ final class AuditListener implements Listener {
     public void onXp(PlayerExpChangeEvent e){action("player-actions",e.getPlayer(),"xp","",String.valueOf(e.getAmount()));}
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onInteract(PlayerInteractEvent e){
-        if(e.getClickedBlock()!=null&&e.getAction()==Action.RIGHT_CLICK_BLOCK&&e.getHand()==org.bukkit.inventory.EquipmentSlot.HAND)
+        if(e.getClickedBlock()!=null&&e.getAction()==Action.RIGHT_CLICK_BLOCK&&e.getHand()==org.bukkit.inventory.EquipmentSlot.HAND&&e.useInteractedBlock()!=Event.Result.DENY){
+            watchSpecial(e.getClickedBlock(),actor(e.getPlayer()));
             plugin.log("player-actions",actor(e.getPlayer()),e.getClickedBlock().getLocation(),"block_use",e.getClickedBlock().getType().name(),"","","",false);
+        }
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onConsume(PlayerItemConsumeEvent e){if(plugin.enabled("item-actions"))action("item-actions",e.getPlayer(),"consume",e.getItem().getType().name(),detail(()->Snapshots.item(e.getItem())));}

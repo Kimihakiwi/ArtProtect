@@ -6,4 +6,4 @@ This repository contains an experimental independent implementation. It is not a
 
 Target: Paper 1.21 through 26.4. Java 21 bytecode; use the JDK required by the server (Java 25 for 26.4). Maven build: `mvn clean verify`.
 
-The first development release must not replace a production protection plugin until the compatibility, durability and recovery tests have passed. See the feature and limitation matrix in this repository.
+Version 0.2.0-dev adds network lookup, bounded repair previews, export, activity statistics, item evidence filters and WorldEdit selection support. It must not replace a production protection plugin until the compatibility, durability and recovery tests have passed. See [development status and limitations](docs/STATUS.md). Repair remains disabled by default.

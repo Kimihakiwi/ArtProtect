@@ -20,6 +20,7 @@ import static dev.kimihakiwi.artprotect.OriginTracker.Actor;
 public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor {
     private Journal journal;
     private ArtProtectAPI api;
+    private RepairEngine repairs;
     private String node;
     private final Set<UUID> inspectors=new HashSet<>();
     private final Map<OriginTracker.Key,String> latest=new LinkedHashMap<>(128,0.75f,true);
@@ -34,6 +35,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         try{
             node=required("server-id","[A-Za-z0-9_.-]{1,64}");
             String type=required("database.type","(?i)(sqlite|mysql|h2)").toLowerCase(Locale.ROOT);
+            if(type.equals("h2"))getLogger().warning("Legacy h2 setting uses SQLite; H2 is not implemented.");
             Journal.Remote remote=null;
             if(type.equals("mysql")){
                 String host=required("database.mysql.host","[A-Za-z0-9.-]{1,253}");
@@ -65,6 +67,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             Bukkit.getScheduler().runTask(this,()->{
                 if(error!=null){getLogger().severe("ArtProtect journal could not start; audit listeners were not enabled.");getServer().getPluginManager().disablePlugin(this);return;}
                 operational=true;
+                repairs=new RepairEngine(this,journal);
                 getServer().getPluginManager().registerEvents(new AuditListener(this),this);
                 getServer().getPluginManager().registerEvents(this,this);
                 api=new ArtProtectAPI(this);
@@ -127,13 +130,13 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         }catch(RuntimeException e){captureFailure(e);return false;}
     }
 
-    private AuditRecord newRecord(Actor a,Location l,String action,String target,String before,String after,String detail,boolean repairable){
+    AuditRecord newRecord(Actor a,Location l,String action,String target,String before,String after,String detail,boolean repairable){
         World w=l==null?null:l.getWorld();
         return new AuditRecord(UUID.randomUUID().toString(),System.currentTimeMillis(),node,w==null?"":w.getUID().toString(),w==null?"":w.getName(),
             l==null?0:l.getBlockX(),l==null?0:l.getBlockY(),l==null?0:l.getBlockZ(),a.id(),a.name(),action,target,before,after,detail,repairable);
     }
 
-    private void remember(Location l,String id){
+    void remember(Location l,String id){
         latest.put(OriginTracker.Key.of(l),id);
         while(latest.size()>100_000)latest.remove(latest.keySet().iterator().next());
     }
@@ -141,6 +144,11 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     CompletableFuture<List<AuditRecord>> lookup(AuditQuery query){
         if(!operational)return CompletableFuture.failedFuture(new IllegalStateException("ArtProtect not ready"));
         return journal.lookup(query);
+    }
+
+    CompletableFuture<List<AuditRecord>> lookupNetwork(AuditQuery query){
+        if(!operational)return CompletableFuture.failedFuture(new IllegalStateException("ArtProtect not ready"));
+        return journal.networkLookup(query);
     }
 
     boolean external(AuditRecord record){
@@ -155,21 +163,31 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     @Override public void onDisable(){
         operational=false;
         getServer().getServicesManager().unregisterAll(this);
-        inspectors.clear();latest.clear();
+        inspectors.clear();latest.clear();if(repairs!=null)repairs.clear();
         if(journal!=null)journal.close();
     }
 
-    void stopInspect(UUID id){inspectors.remove(id);}
+    void stopInspect(UUID id){inspectors.remove(id);if(repairs!=null)repairs.forget(id);}
+    void invalidate(Location l){remember(l,"unverified");}
+    boolean readyForRepair(){
+        Journal.Status s=journal.status();
+        return operational&&repairEnabled&&s.ready()&&s.rejected()==0&&s.failures()==0&&captureErrors.get()==0
+            &&groups.contains("blocks")&&groups.contains("natural")&&worlds.isEmpty()&&actors.isEmpty()&&materials.isEmpty()&&actions.isEmpty();
+    }
+    boolean currentRecord(Location l,String id){return id.equals(latest.get(OriginTracker.Key.of(l)));}
+    boolean canRepair(Player p){return p.isOnline()&&(p.hasPermission("artprotect.admin")||p.hasPermission("artprotect.repair"));}
+    boolean isRepairEnabled(){return repairEnabled;}
+    boolean allowed(Material m){return m.isAir()||Set.of("STONE","COBBLESTONE","DIRT","GRASS_BLOCK","NETHERRACK","DEEPSLATE","ANDESITE","DIORITE","GRANITE").contains(m.name())&&repairMaterials.contains(normal(m.name()));}
     private boolean permit(CommandSender s,String permission){
         if(s.hasPermission("artprotect.admin")||s.hasPermission("artprotect."+permission))return true;
         s.sendMessage("ArtProtect: permission denied.");return false;
     }
-    private void sync(Runnable r){if(isEnabled())Bukkit.getScheduler().runTask(this,r);}
+    void sync(Runnable r){if(isEnabled())Bukkit.getScheduler().runTask(this,r);}
     private void error(CommandSender sender){sender.sendMessage("ArtProtect: lookup failed or journal busy.");}
     private void show(CommandSender sender,List<AuditRecord> records){
         if(records.isEmpty()){sender.sendMessage("ArtProtect: no matching records.");return;}
         for(AuditRecord r:records){
-            sender.sendMessage("["+java.time.Instant.ofEpochMilli(r.time())+"] "+r.actor()+" "+r.action()+" "+r.target()+" @ "+r.worldName()+" "+r.x()+","+r.y()+","+r.z()+" #"+r.id());
+            sender.sendMessage("["+java.time.Instant.ofEpochMilli(r.time())+"] "+r.actor()+" "+r.action()+" "+r.target()+" @ "+r.node()+"/"+r.worldName()+" "+r.x()+","+r.y()+","+r.z()+" #"+r.id());
         }
     }
 
@@ -189,12 +207,23 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
 
     @Override public boolean onCommand(CommandSender sender,Command command,String label,String[] args){
         String sub=args.length==0?"help":normal(args[0]);
+        if(!operational&&!Set.of("help","stats","status").contains(sub)){sender.sendMessage("ArtProtect: journal not ready.");return true;}
         try{
             switch(sub){
-                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global> a:<action> i:<target> w:<world> p:<page> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm]");
+                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h]");
                 case "stats","status"->{
                     if(!permit(sender,"status"))return true;
                     if(journal==null){sender.sendMessage("ArtProtect: journal unavailable.");return true;}
+                    if(args.length>=2&&args[1].equalsIgnoreCase("activity")){
+                        if(!permit(sender,"lookup"))return true;
+                        long since=Math.max(0,System.currentTimeMillis()-(args.length==3?duration(args[2]):86_400_000L));
+                        journal.activity(node,since).whenComplete((counts,failure)->sync(()->{
+                            if(failure!=null){error(sender);return;}
+                            sender.sendMessage("ArtProtect: committed activity counts (top 50 action types)");
+                            counts.forEach((action,count)->sender.sendMessage(action+": "+count));
+                        }));
+                        return true;
+                    }
                     Journal.Status status=journal.status();
                     sender.sendMessage("ArtProtect: ready="+status.ready()+", memoryPending="+status.memoryPending()+", mirrorHealthy="+status.mirrorHealthy()+", mirrorPending="+status.mirrorPending());
                     sender.sendMessage("lastLocalSave="+status.lastLocalSave()+", lastMirrorSave="+status.lastMirrorSave()+", failures="+status.failures()+", rejected="+status.rejected()+", captureErrors="+captureErrors.get());
@@ -208,8 +237,36 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 }
                 case "lookup","l"->{
                     if(!permit(sender,"lookup"))return true;
-                    AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length));
+                    AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),false);
                     lookup(q).whenComplete((rows,failure)->sync(()->{if(failure!=null)error(sender);else show(sender,rows);}));
+                }
+                case "export"->{
+                    if(!permit(sender,"export"))return true;
+                    AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),false);
+                    AuditQuery page=new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),200,q.offset()*20,q.evidence(),q.bounds());
+                    journal.export(page,getDataFolder().toPath().resolve("exports")).whenComplete((file,failure)->sync(()->{
+                        if(failure!=null){error(sender);return;}
+                        sender.sendMessage("ArtProtect: export saved to exports/"+file.getFileName());
+                    }));
+                }
+                case "network"->{
+                    if(!permit(sender,"network"))return true;
+                    AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),true);
+                    sender.sendMessage("ArtProtect: committed MySQL mirror records only; recent local records may be absent.");
+                    journal.networkLookup(q).whenComplete((rows,failure)->sync(()->{if(failure!=null)error(sender);else show(sender,rows);}));
+                }
+                case "plan"->{
+                    if(!permit(sender,"repair"))return true;
+                    if(!(sender instanceof Player p)){sender.sendMessage("Players only.");return true;}
+                    AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),false);
+                    if((q.x()==null&&q.bounds()==null)||q.radius()>64||q.actor()==null||q.offset()!=0||q.since()<System.currentTimeMillis()-86_400_000L-1000L)
+                        throw new IllegalArgumentException("Plan requires u:<player>, r:0..64 or #we, time <= 24h and page 1");
+                    repairs.preview(p,new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),101,0,q.evidence(),q.bounds()),null,false);
+                }
+                case "apply"->{
+                    if(!permit(sender,"repair"))return true;
+                    if(!(sender instanceof Player p)||args.length!=2)throw new IllegalArgumentException("Usage: /ap apply <token>");
+                    repairs.apply(p,args[1],null);
                 }
                 case "detail"->{
                     if(!permit(sender,"detail"))return true;
@@ -229,7 +286,9 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     if(!permit(sender,"repair"))return true;
                     if(!(sender instanceof Player p)){sender.sendMessage("Players only.");return true;}
                     if(args.length<2||args.length>3||(args.length==3&&!args[2].equalsIgnoreCase("confirm")))throw new IllegalArgumentException("Usage: /ap "+sub+" <uuid> [confirm]");
-                    repair(p,args[1],args.length==3,sub);
+                    AuditQuery q=byId(args[1]);
+                    if(args.length==3)repairs.apply(p,null,q.id());
+                    else repairs.preview(p,q,q.id(),!sub.equals("rollback"));
                 }
                 default->sender.sendMessage("ArtProtect: unknown command. Use /ap help.");
             }
@@ -242,23 +301,33 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         return new AuditQuery(id,node,null,null,null,null,0,null,null,null,0,1,0);
     }
 
-    private AuditQuery parseQuery(CommandSender sender,String[] args){
-        String actor=null,action=null,target=null,world=null;
+    private AuditQuery parseQuery(CommandSender sender,String[] args,boolean network){
+        String actor=null,action=null,target=null,world=null,evidence=null,searchNode=network?null:node;
         long since=System.currentTimeMillis()-3_600_000;
         Integer x=null,y=null,z=null;int radius=0,page=1;
+        AuditQuery.Bounds bounds=null;
         for(String arg:args){
             String[] pair=arg.split(":",2);
             if(pair.length!=2||pair[1].isBlank())throw new IllegalArgumentException("Invalid lookup filter: "+arg);
             switch(normal(pair[0])){
+                case "n"->{if(!network)throw new IllegalArgumentException("Server filter requires /ap network");searchNode=pair[1];}
                 case "u"->actor=pair[1];
                 case "a"->action=normal(pair[1]);
                 case "i"->target=pair[1];
-                case "w"->world=pair[1];
+                case "q"->evidence=pair[1];
+                case "w"->{if(bounds!=null)throw new IllegalArgumentException("Do not combine w: and #we");world=pair[1];}
                 case "p"->page=Integer.parseInt(pair[1]);
                 case "t"->since=Math.max(0,System.currentTimeMillis()-duration(pair[1]));
                 case "r"->{
+                    bounds=null;
                     if(pair[1].equalsIgnoreCase("#global")){world=null;x=y=z=null;radius=0;break;}
                     if(!(sender instanceof Player p))throw new IllegalArgumentException("Radius requires a player");
+                    if(pair[1].equalsIgnoreCase("#we")){
+                        if(network)throw new IllegalArgumentException("Selection is local only");
+                        if(Arrays.stream(args).anyMatch(arg2->arg2.regionMatches(true,0,"w:",0,2)))throw new IllegalArgumentException("Do not combine w: and #we");
+                        SelectionBridge.Selection selected=SelectionBridge.read(p);
+                        world=selected.world();bounds=selected.bounds();x=y=z=null;radius=0;break;
+                    }
                     Location l=p.getLocation();world=l.getWorld().getUID().toString();
                     if(pair[1].equalsIgnoreCase("#world")){x=y=z=null;radius=0;break;}
                     radius=Integer.parseInt(pair[1]);x=l.getBlockX();y=l.getBlockY();z=l.getBlockZ();
@@ -267,7 +336,8 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             }
         }
         if(page<1||page>10_001)throw new IllegalArgumentException("Invalid page");
-        return new AuditQuery(null,node,world,actor,action,target,since,x,y,z,radius,10,(page-1)*10);
+        if(x!=null&&network)throw new IllegalArgumentException("Use w:<world> for network lookup");
+        return new AuditQuery(null,searchNode,world,actor,action,target,since,x,y,z,radius,10,(page-1)*10,evidence,bounds);
     }
 
     static long duration(String input){
@@ -284,56 +354,10 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         return result;
     }
 
-    private void repair(Player player,String value,boolean confirm,String sub){
-        lookup(byId(value)).thenCompose(rows->{
-            if(rows.isEmpty())return CompletableFuture.completedFuture(List.<AuditRecord>of());
-            AuditRecord r=rows.getFirst();
-            if(!r.repairable()||r.worldId().isEmpty()||r.before().isEmpty()||r.after().isEmpty())
-                return CompletableFuture.completedFuture(List.<AuditRecord>of());
-            if((sub.equals("undo")||sub.equals("restore"))&&!r.action().equals("repair"))return CompletableFuture.completedFuture(List.<AuditRecord>of());
-            AuditQuery q=new AuditQuery(null,node,r.worldId(),null,null,null,0,r.x(),r.y(),r.z(),0,200,0);
-            return lookup(q).thenApply(history->{
-                Optional<AuditRecord> newest=history.stream().filter(e->!e.before().isEmpty()&&!e.after().isEmpty()).findFirst();
-                return newest.isPresent()&&newest.get().id().equals(r.id())?List.of(r):List.<AuditRecord>of();
-            });
-        }).whenComplete((rows,failure)->sync(()->{
-            if(failure!=null){error(player);return;}
-            if(rows.isEmpty()){player.sendMessage("Repair refused: not the latest reversible simple-block record.");return;}
-            AuditRecord r=rows.getFirst();
-            player.sendMessage("Repair preview: "+r.worldName()+" "+r.x()+","+r.y()+","+r.z()+" | "+r.after()+" -> "+r.before());
-            if(!confirm){player.sendMessage("Use the same command with confirm. Repair is disabled by default.");return;}
-            if(!repairEnabled||!permit(player,"repair")||!player.isOnline()||journal.status().memoryPending()!=0||
-                journal.status().rejected()!=0||journal.status().failures()!=0||captureErrors.get()!=0||
-                !groups.contains("blocks")||!groups.contains("natural")||!worlds.isEmpty()||!actors.isEmpty()||!materials.isEmpty()||!actions.isEmpty()){
-                player.sendMessage("Repair refused: disabled or uncommitted audit records.");return;
-            }
-            try{
-                World world=Bukkit.getWorld(UUID.fromString(r.worldId()));
-                if(world==null||!world.isChunkLoaded(r.x()>>4,r.z()>>4)||r.y()<world.getMinHeight()||r.y()>=world.getMaxHeight())throw new IllegalArgumentException("World or chunk is not available");
-                Block b=world.getBlockAt(r.x(),r.y(),r.z());
-                String last=latest.get(OriginTracker.Key.of(b));
-                if(!r.id().equals(last))throw new IllegalArgumentException("Only current-session verified changes can be repaired");
-                BlockData expected=Bukkit.createBlockData(r.after()),desired=Bukkit.createBlockData(r.before());
-                if(b.getState() instanceof TileState||!allowed(expected.getMaterial())||!allowed(desired.getMaterial())||!b.getBlockData().getAsString().equals(expected.getAsString()))
-                    throw new IllegalArgumentException("Current block differs or is not in the repair allowlist");
-                if(!desired.getMaterial().isAir()&&!world.getNearbyEntities(b.getLocation().add(0.5,0.5,0.5),0.6,0.6,0.6).isEmpty())
-                    throw new IllegalArgumentException("Entity occupies target position");
-                AuditRecord audit=newRecord(AuditListener.actor(player),b.getLocation(),"repair",desired.getMaterial().name(),expected.getAsString(),desired.getAsString(),"source="+r.id(),true);
-                b.setBlockData(desired,false);
-                if(!journal.offer(audit)){
-                    b.setBlockData(expected,false);throw new IllegalArgumentException("Audit queue unavailable; change reverted");
-                }
-                remember(b.getLocation(),audit.id());
-                player.sendMessage("Repair applied, audit ID: "+audit.id()+". No item or entity restoration performed.");
-            }catch(RuntimeException e){player.sendMessage("Repair refused: "+e.getMessage());}
-        }));
-    }
-    private boolean allowed(Material m){return m.isAir()||Set.of("STONE","COBBLESTONE","DIRT","GRASS_BLOCK","NETHERRACK","DEEPSLATE","ANDESITE","DIORITE","GRANITE").contains(m.name())&&repairMaterials.contains(normal(m.name()));}
-
     @Override public List<String> onTabComplete(CommandSender sender,Command command,String alias,String[] args){
-        if(args.length==1)return List.of("help","lookup","inspect","detail","stats","rollback","restore","undo").stream().filter(s->s.startsWith(normal(args[0]))).toList();
-        if(args.length>=2&&args[0].equalsIgnoreCase("lookup"))return List.of("u:","t:1h","r:10","r:#world","r:#global","a:","i:","w:","p:1").stream().filter(s->s.startsWith(normal(args[args.length-1]))).toList();
-        if(args.length==2&&args[0].equalsIgnoreCase("stats"))return List.of("db");
+        if(args.length==1)return List.of("help","lookup","network","inspect","detail","stats","rollback","restore","undo","plan","apply","export").stream().filter(s->s.startsWith(normal(args[0]))).toList();
+        if(args.length>=2&&List.of("lookup","network","plan","export").contains(normal(args[0])))return List.of("u:","t:1h","r:10","r:#world","r:#global","r:#we","a:","i:","q:","w:","n:","p:1").stream().filter(s->s.startsWith(normal(args[args.length-1]))).toList();
+        if(args.length==2&&args[0].equalsIgnoreCase("stats"))return List.of("db","activity");
         if(args.length==3&&List.of("rollback","restore","undo").contains(normal(args[0])))return List.of("confirm");
         return List.of();
     }

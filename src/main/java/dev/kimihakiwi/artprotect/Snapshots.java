@@ -30,8 +30,18 @@ final class Snapshots {
 
     static String item(ItemStack stack) {
         if (stack == null || stack.getType().isAir()) return "-";
-        return stack.getType().getKey()+","+stack.getAmount()+","+encode(stack.serializeAsBytes());
+        StringBuilder result=new StringBuilder(stack.getType().getKey()+","+stack.getAmount()+","+encode(stack.serializeAsBytes()));
+        var meta=stack.getItemMeta();
+        if(meta!=null){
+            if(meta.hasDisplayName())result.append("\tname=").append(text(MiniMessage.miniMessage().serialize(meta.displayName())));
+            if(meta.hasLore()&&meta.lore()!=null)for(var line:meta.lore())result.append("\tlore=").append(text(MiniMessage.miniMessage().serialize(line)));
+            meta.getEnchants().forEach((enchant,level)->result.append("\tenchant=").append(enchant.getKey()).append(':').append(level));
+        }
+        if(result.length()>900_000)throw new IllegalArgumentException("Item snapshot too large");
+        return result.toString();
     }
+
+    private static String text(String value){return value.replace("\\","\\\\").replace("\r","\\r").replace("\n","\\n").replace("\t","\\t");}
 
     static ItemStack[] copy(Inventory inventory) {
         ItemStack[] source=inventory.getContents();
@@ -51,6 +61,22 @@ final class Snapshots {
     }
 
     static boolean same(ItemStack[] a,ItemStack[] b){return Arrays.equals(a,b);}
+
+    static String delta(ItemStack[] before,ItemStack[] after){
+        java.util.Map<ItemStack,Integer> counts=new java.util.LinkedHashMap<>();
+        for(int pass=0;pass<2;pass++){
+            for(ItemStack stack:pass==0?before:after){
+                if(stack==null||stack.getType().isAir())continue;
+                ItemStack key=stack.clone();key.setAmount(1);
+                counts.merge(key,pass==0?-stack.getAmount():stack.getAmount(),Integer::sum);
+            }
+        }
+        StringBuilder text=new StringBuilder();
+        for(var entry:counts.entrySet())if(entry.getValue()!=0){
+            text.append("\n").append(entry.getKey().getType().getKey()).append(':').append(entry.getValue());
+        }
+        return text.toString();
+    }
 
     static String block(BlockState state) throws IOException {
         StringBuilder text=new StringBuilder();
