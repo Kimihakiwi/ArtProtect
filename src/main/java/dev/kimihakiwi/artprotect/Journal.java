@@ -1,0 +1,314 @@
+package dev.kimihakiwi.artprotect;
+
+import java.nio.file.Path;
+import java.sql.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Logger;
+
+final class Journal implements AutoCloseable {
+    record Remote(String url, String user, String password) {}
+    record Status(boolean ready, boolean mirrorHealthy, int memoryPending, long mirrorPending,
+                  long lastLocalSave, long lastMirrorSave, long failures, long rejected) {}
+
+    static final String FIELDS = "event_id,event_time,node_id,world_uuid,world_name,x,y,z,actor_id,actor_name,action_name,target_name,before_data,after_data,detail_data,repairable";
+    static final String VALUES = "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?";
+    static final String TABLE = "artprotect_events";
+    private final String localUrl;
+    private final Remote remote;
+    private final int batchSize;
+    private final int flushMs;
+    private final int mirrorMs;
+    private final Logger logger;
+    private final BlockingQueue<AuditRecord> pending;
+    private final List<AuditRecord> retry = new ArrayList<>();
+    private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "ArtProtect-journal"));
+    private final ScheduledExecutorService replicator = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "ArtProtect-mirror"));
+    private final Semaphore requests = new Semaphore(64);
+    private final AtomicLong failures = new AtomicLong();
+    private final AtomicLong rejected = new AtomicLong();
+    private final AtomicLong queuedChars = new AtomicLong();
+    private final AtomicLong lastWarning = new AtomicLong();
+    private volatile boolean ready;
+    private volatile boolean closed;
+    private volatile boolean mirrorHealthy;
+    private volatile int retrySize;
+    private volatile long mirrorPending = -1;
+    private volatile long lastLocalSave;
+    private volatile long lastMirrorSave;
+    private Connection local;
+
+    Journal(Path file, Remote remote, int capacity, int batchSize, int flushMs, int mirrorMs, Logger logger) {
+        this.localUrl = "jdbc:sqlite:" + file.toAbsolutePath();
+        this.remote = remote;
+        this.pending = new ArrayBlockingQueue<>(capacity);
+        this.batchSize = batchSize;
+        this.flushMs = flushMs;
+        this.mirrorMs = mirrorMs;
+        this.logger = logger;
+    }
+
+    CompletableFuture<Void> start() {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        writer.execute(() -> {
+            try {
+                if (closed) throw new IllegalStateException("Journal closed");
+                local = openLocal();
+                createLocal(local);
+                ready = true;
+                writer.scheduleWithFixedDelay(this::flushSafely, flushMs, flushMs, TimeUnit.MILLISECONDS);
+                if (remote != null) replicator.scheduleWithFixedDelay(this::mirrorSafely, 0, mirrorMs, TimeUnit.MILLISECONDS);
+                done.complete(null);
+            } catch (Exception e) {
+                fail("Startup", e);
+                done.completeExceptionally(e);
+            }
+        });
+        return done;
+    }
+
+    private static Connection openDriver(String clazz, String url, Properties props) throws Exception {
+        Driver driver = (Driver) Class.forName(clazz).getDeclaredConstructor().newInstance();
+        Connection connection = driver.connect(url, props);
+        if (connection == null) throw new SQLException("Driver rejected URL");
+        return connection;
+    }
+
+    private Connection openLocal() throws Exception {
+        Connection connection = openDriver("org.sqlite.JDBC", localUrl, new Properties());
+        try (Statement s = connection.createStatement()) {
+            s.execute("PRAGMA busy_timeout=5000");
+            s.execute("PRAGMA journal_mode=WAL");
+            s.execute("PRAGMA synchronous=FULL");
+        } catch (SQLException e) {
+            connection.close();
+            throw e;
+        }
+        return connection;
+    }
+
+    private static String columns(String text) {
+        return "event_id VARCHAR(36) NOT NULL UNIQUE,event_time BIGINT NOT NULL,node_id VARCHAR(64) NOT NULL,"
+            + "world_uuid VARCHAR(36) NOT NULL,world_name VARCHAR(128) NOT NULL,x INT NOT NULL,y INT NOT NULL,z INT NOT NULL,"
+            + "actor_id VARCHAR(128) NOT NULL,actor_name VARCHAR(128) NOT NULL,action_name VARCHAR(64) NOT NULL,"
+            + "target_name VARCHAR(255) NOT NULL,before_data " + text + " NOT NULL,after_data " + text
+            + " NOT NULL,detail_data " + text + " NOT NULL,repairable INT NOT NULL";
+    }
+
+    static void createLocal(Connection c) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE IF NOT EXISTS " + TABLE + "(seq INTEGER PRIMARY KEY AUTOINCREMENT," + columns("TEXT") + ",mirrored INT NOT NULL DEFAULT 0)");
+            s.execute("CREATE INDEX IF NOT EXISTS ap_time ON " + TABLE + "(event_time)");
+            s.execute("CREATE INDEX IF NOT EXISTS ap_location ON " + TABLE + "(world_uuid,x,y,z,event_time)");
+            s.execute("CREATE INDEX IF NOT EXISTS ap_actor ON " + TABLE + "(actor_id,event_time)");
+            s.execute("CREATE INDEX IF NOT EXISTS ap_mirror ON " + TABLE + "(mirrored,seq)");
+        }
+    }
+
+    private static void createRemote(Connection c) throws SQLException {
+        try (Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE IF NOT EXISTS " + TABLE + "(seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,"
+                + columns("MEDIUMTEXT") + ",INDEX ap_time(event_time),INDEX ap_location(node_id,world_uuid,x,y,z,event_time),"
+                + "INDEX ap_actor(actor_id,event_time)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        }
+    }
+
+    private static long weight(AuditRecord record){return 1024L+record.before().length()+record.after().length()+record.detail().length();}
+
+    synchronized boolean offer(AuditRecord record) {
+        long weight=weight(record);
+        if (!ready || closed || queuedChars.get()+weight>32_000_000L) {
+            rejected.incrementAndGet();
+            warn("Audit queue rejected a record; inspect status immediately.");
+            return false;
+        }
+        queuedChars.addAndGet(weight);
+        if (!pending.offer(record)) {
+            queuedChars.addAndGet(-weight);
+            rejected.incrementAndGet();
+            warn("Audit queue rejected a record; inspect status immediately.");
+            return false;
+        }
+        return true;
+    }
+
+    private static void bind(PreparedStatement s, AuditRecord r) throws SQLException {
+        s.setString(1,r.id()); s.setLong(2,r.time()); s.setString(3,r.node());
+        s.setString(4,r.worldId()); s.setString(5,r.worldName());
+        s.setInt(6,r.x()); s.setInt(7,r.y()); s.setInt(8,r.z());
+        s.setString(9,r.actorId()); s.setString(10,r.actor()); s.setString(11,r.action());
+        s.setString(12,r.target()); s.setString(13,r.before()); s.setString(14,r.after());
+        s.setString(15,r.detail()); s.setInt(16,r.repairable()?1:0);
+    }
+
+    static void insert(Connection c, List<AuditRecord> records, boolean mysql) throws SQLException {
+        String suffix = mysql ? " ON DUPLICATE KEY UPDATE event_id=event_id" : " ON CONFLICT(event_id) DO NOTHING";
+        c.setAutoCommit(false);
+        try (PreparedStatement s = c.prepareStatement("INSERT INTO " + TABLE + "(" + FIELDS + ") VALUES(" + VALUES + ")" + suffix)) {
+            for (AuditRecord record : records) { bind(s,record); s.addBatch(); }
+            s.executeBatch();
+            c.commit();
+        } catch (SQLException e) {
+            try { c.rollback(); }
+            catch (SQLException other) {
+                e.addSuppressed(other);
+                try { c.close(); } catch(SQLException closing){e.addSuppressed(closing);}
+                throw e;
+            }
+            throw e;
+        } finally {
+            if(!c.isClosed())c.setAutoCommit(true);
+        }
+    }
+
+    private void flush() throws SQLException {
+        if (retry.isEmpty()) pending.drainTo(retry, batchSize);
+        retrySize = retry.size();
+        if (retry.isEmpty()) return;
+        insert(local,retry,false);
+        queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());
+        retry.clear();
+        retrySize = 0;
+        lastLocalSave = System.currentTimeMillis();
+    }
+
+    private void flushSafely() {
+        if (closed || !ready) return;
+        try {
+            if(local==null||local.isClosed()){local=openLocal();createLocal(local);}
+            flush();
+        } catch (Exception e) {
+            fail("Local save",e);
+            if(local!=null){try{local.close();}catch(SQLException closing){fail("Reconnect close",closing);}local=null;}
+        }
+    }
+
+    private static AuditRecord read(ResultSet r) throws SQLException {
+        return new AuditRecord(r.getString("event_id"),r.getLong("event_time"),r.getString("node_id"),
+            r.getString("world_uuid"),r.getString("world_name"),r.getInt("x"),r.getInt("y"),r.getInt("z"),
+            r.getString("actor_id"),r.getString("actor_name"),r.getString("action_name"),r.getString("target_name"),
+            r.getString("before_data"),r.getString("after_data"),r.getString("detail_data"),r.getInt("repairable") != 0);
+    }
+
+    private void mirrorSafely() {
+        if (closed || !ready) return;
+        try (Connection source = openLocal()) {
+            List<AuditRecord> batch = new ArrayList<>();
+            try (PreparedStatement s = source.prepareStatement("SELECT " + FIELDS + " FROM " + TABLE + " WHERE mirrored=0 ORDER BY seq LIMIT ?")) {
+                s.setInt(1,batchSize);
+                try (ResultSet r = s.executeQuery()) {
+                    long size=0;
+                    while(r.next()){
+                        AuditRecord record=read(r);
+                        if(!batch.isEmpty()&&size+weight(record)>8_000_000L)break;
+                        size+=weight(record);batch.add(record);
+                    }
+                }
+            }
+            try (Statement s = source.createStatement(); ResultSet r = s.executeQuery("SELECT COUNT(*) FROM " + TABLE + " WHERE mirrored=0")) {
+                if (r.next()) mirrorPending = r.getLong(1);
+            }
+            Properties props = new Properties();
+            props.setProperty("user",remote.user());
+            props.setProperty("password",remote.password());
+            props.setProperty("connectTimeout","3000");
+            props.setProperty("socketTimeout","5000");
+            try (Connection target = openDriver("com.mysql.cj.jdbc.Driver",remote.url(),props)) {
+                createRemote(target);
+                if (!batch.isEmpty()) {
+                    insert(target,batch,true);
+                    try (PreparedStatement s = source.prepareStatement("UPDATE " + TABLE + " SET mirrored=1 WHERE event_id=?")) {
+                        source.setAutoCommit(false);
+                        try {
+                            for (AuditRecord record:batch) {s.setString(1,record.id());s.addBatch();}
+                            s.executeBatch();
+                            source.commit();
+                        } catch(SQLException e){source.rollback();throw e;}
+                    }
+                    mirrorPending = Math.max(0,mirrorPending-batch.size());
+                    lastMirrorSave = System.currentTimeMillis();
+                }
+                mirrorHealthy = true;
+            }
+        } catch(Exception e) {
+            mirrorHealthy = false;
+            fail("MySQL mirror",e);
+        }
+    }
+
+    CompletableFuture<List<AuditRecord>> lookup(AuditQuery q) {
+        if (!ready || closed || !requests.tryAcquire()) return CompletableFuture.failedFuture(new IllegalStateException("Journal busy"));
+        CompletableFuture<List<AuditRecord>> future = new CompletableFuture<>();
+        try {
+            writer.execute(() -> {
+                try { future.complete(query(local,q)); }
+                catch(Exception e) {future.completeExceptionally(e);}
+                finally {requests.release();}
+            });
+        } catch(RejectedExecutionException e){requests.release();future.completeExceptionally(e);}
+        return future;
+    }
+
+    static List<AuditRecord> query(Connection c, AuditQuery q) throws SQLException {
+        StringBuilder sql = new StringBuilder("SELECT ").append(FIELDS).append(" FROM ").append(TABLE).append(" WHERE event_time>=?");
+        List<Object> params = new ArrayList<>();
+        params.add(q.since());
+        if(q.id()!=null){sql.append(" AND event_id=?");params.add(q.id());}
+        if(q.node()!=null){sql.append(" AND node_id=?");params.add(q.node());}
+        if(q.world()!=null){sql.append(" AND (world_uuid=? OR world_name=?)");params.add(q.world());params.add(q.world());}
+        if(q.actor()!=null){sql.append(" AND (actor_id=? OR LOWER(actor_name)=?)");params.add(q.actor());params.add(q.actor().toLowerCase(Locale.ROOT));}
+        if(q.action()!=null){sql.append(" AND action_name=?");params.add(q.action());}
+        if(q.target()!=null){sql.append(" AND LOWER(target_name)=?");params.add(q.target().toLowerCase(Locale.ROOT));}
+        if(q.x()!=null){
+            sql.append(" AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ?");
+            for(int value:new int[]{q.x(),q.y(),q.z()}){params.add((long)value-q.radius());params.add((long)value+q.radius());}
+        }
+        sql.append(" ORDER BY event_time DESC,seq DESC LIMIT ? OFFSET ?");
+        params.add(q.limit());params.add(q.offset());
+        try(PreparedStatement s=c.prepareStatement(sql.toString())){
+            for(int i=0;i<params.size();i++)s.setObject(i+1,params.get(i));
+            List<AuditRecord> result=new ArrayList<>();
+            try(ResultSet r=s.executeQuery()){
+                long size=0;
+                while(r.next()){
+                    AuditRecord record=read(r);size+=weight(record);
+                    if(size>8_000_000L)throw new SQLException("Lookup payload exceeds memory limit");
+                    result.add(record);
+                }
+            }
+            return List.copyOf(result);
+        }
+    }
+
+    Status status(){return new Status(ready&&!closed,mirrorHealthy,pending.size()+retrySize,remote==null?0:mirrorPending,lastLocalSave,lastMirrorSave,failures.get(),rejected.get());}
+
+    private void fail(String operation,Exception e){
+        failures.incrementAndGet();
+        String code=e instanceof SQLException s?" SQLState="+s.getSQLState()+" code="+s.getErrorCode():"";
+        warn(operation+" failed: "+e.getClass().getSimpleName()+code);
+    }
+
+    private void warn(String message){
+        long now=System.currentTimeMillis(),old=lastWarning.get();
+        if(now-old>=60_000&&lastWarning.compareAndSet(old,now))logger.warning(message);
+    }
+
+    @Override public void close(){
+        synchronized(this){closed=true;ready=false;}
+        replicator.shutdownNow();
+        try{
+            Future<?> finish=writer.submit(()->{
+                try{
+                    if(local==null||local.isClosed()){local=openLocal();createLocal(local);}
+                    while(!pending.isEmpty()||!retry.isEmpty())flush();
+                }catch(Exception e){fail("Shutdown flush",e);}
+                finally{if(local!=null)try{local.close();}catch(SQLException e){fail("Shutdown close",e);}}
+            });
+            finish.get(10,TimeUnit.SECONDS);
+        }catch(InterruptedException e){Thread.currentThread().interrupt();}
+        catch(Exception e){fail("Shutdown",e);}
+        finally{writer.shutdownNow();}
+        if(!pending.isEmpty()||retrySize!=0)logger.severe("Unflushed ArtProtect audit records remain in memory.");
+    }
+}

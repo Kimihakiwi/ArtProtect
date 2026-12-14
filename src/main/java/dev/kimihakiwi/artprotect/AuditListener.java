@@ -1,0 +1,351 @@
+package dev.kimihakiwi.artprotect;
+
+import java.util.*;
+import java.util.function.Supplier;
+import org.bukkit.*;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.TileState;
+import org.bukkit.entity.*;
+import org.bukkit.event.*;
+import org.bukkit.event.block.*;
+import org.bukkit.event.entity.*;
+import org.bukkit.event.inventory.*;
+import org.bukkit.event.player.*;
+import org.bukkit.event.enchantment.EnchantItemEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
+import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.text.minimessage.MiniMessage;
+import org.bukkit.event.world.StructureGrowEvent;
+import org.bukkit.event.hanging.HangingPlaceEvent;
+import org.bukkit.event.hanging.HangingBreakByEntityEvent;
+import static dev.kimihakiwi.artprotect.OriginTracker.Actor;
+
+final class AuditListener implements Listener {
+    private final ArtProtect plugin;
+    private final OriginTracker fire=new OriginTracker(50_000,600_000);
+    private final OriginTracker fluid=new OriginTracker(50_000,600_000);
+    private final Map<OriginTracker.Key,PendingBlock> naturalChanges=new HashMap<>();
+    private final Map<OriginTracker.Key,PendingInventory> inventories=new HashMap<>();
+    private record PendingBlock(Location location,String before,String detail,Actor actor,String action){}
+    private record PendingInventory(Inventory inventory,Location location,ItemStack[] before,Actor actor,String cause,String source){}
+    private boolean blockTask,inventoryTask;
+
+    AuditListener(ArtProtect plugin){this.plugin=plugin;}
+    static Actor actor(Entity entity){
+        if(entity==null)return Actor.natural("=unknown");
+        if(entity instanceof Player p)return new Actor(p.getUniqueId().toString(),p.getName());
+        return new Actor(entity.getUniqueId().toString(),"="+entity.getType().name().toLowerCase(Locale.ROOT));
+    }
+    private String detail(Supplier<String> supplier){try{return supplier.get();}catch(RuntimeException|LinkageError e){plugin.captureFailure(e);return "capture_failed";}}
+    private String blockDetail(BlockState state){
+        try{return Snapshots.block(state);}catch(Exception|LinkageError e){plugin.captureFailure(e);return "capture_failed";}
+    }
+    private boolean simple(BlockState state){return !(state instanceof TileState);}
+    private void action(String group,Entity e,String action,String target,String detail){
+        plugin.log(group,actor(e),e==null?null:e.getLocation(),action,target,"","",detail,false);
+    }
+    private void block(String group,Actor actor,BlockState old,BlockState next,String action){
+        if(!plugin.enabled(group))return;
+        String before=old.getBlockData().getAsString(),after=next.getBlockData().getAsString();
+        if(before.equals(after))return;
+        plugin.log(group,actor,old.getLocation(),action,next.getType().isAir()?old.getType().name():next.getType().name(),
+            before,after,blockDetail(old)+"\n---after---\n"+blockDetail(next),simple(old)&&simple(next));
+    }
+    private static boolean fireType(Material type){return type==Material.FIRE||type.name().equals("SOUL_FIRE");}
+    private static boolean liquid(Material type){return type==Material.WATER||type==Material.LAVA;}
+    private void observe(Block block,Actor source,String action){
+        if(!plugin.enabled("natural"))return;
+        Location location=block.getLocation();
+        OriginTracker.Key key=OriginTracker.Key.of(location);
+        PendingBlock prev=naturalChanges.get(key);
+        if(prev!=null){
+            Actor chosen=prev.actor().equals(source)?source:Actor.natural("=mixed");
+            naturalChanges.put(key,new PendingBlock(location,prev.before(),prev.detail(),chosen,action));
+            return;
+        }
+        if(naturalChanges.size()>=8192){plugin.captureFailure(new IllegalStateException("Natural event buffer full"));return;}
+        BlockState old=block.getState();
+        naturalChanges.put(key,new PendingBlock(location,old.getBlockData().getAsString(),blockDetail(old),source,action));
+        if(!blockTask){
+            blockTask=true;
+            Bukkit.getScheduler().runTask(plugin,this::finishBlocks);
+        }
+    }
+    private void finishBlocks(){
+        blockTask=false;
+        List<PendingBlock> changes=new ArrayList<>(naturalChanges.values());
+        naturalChanges.clear();
+        for(PendingBlock change:changes){
+            Location l=change.location();
+            if(l.getWorld()==null||!l.getWorld().isChunkLoaded(l.getBlockX()>>4,l.getBlockZ()>>4))continue;
+            Block current=l.getBlock();
+            String next=current.getBlockData().getAsString();
+            if(!change.before().equals(next)){
+                if(!fireType(current.getType()))fire.remove(current);
+                if(!liquid(current.getType()))fluid.remove(current);
+                plugin.log("natural",change.actor(),l,change.action(),current.getType().name(),change.before(),next,
+                    change.detail()+"\n---after---\n"+blockDetail(current.getState()),false);
+            }
+        }
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onPlace(BlockPlaceEvent e){
+        Block placed=e.getBlockPlaced();
+        fire.remove(placed);fluid.remove(placed);
+        block("blocks",actor(e.getPlayer()),e.getBlockReplacedState(),placed.getState(),"block_place");
+        if(fireType(placed.getType()))fire.put(placed,actor(e.getPlayer()));
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onBreak(BlockBreakEvent e){
+        Block b=e.getBlock();
+        fire.remove(b);fluid.remove(b);
+        if(!plugin.enabled("blocks"))return;
+        BlockState old=b.getState();
+        plugin.log("blocks",actor(e.getPlayer()),b.getLocation(),"block_break",b.getType().name(),old.getBlockData().getAsString(),
+            "minecraft:air",blockDetail(old),simple(old));
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onBucketEmpty(PlayerBucketEmptyEvent e){
+        Block b=e.getBlock();Actor a=actor(e.getPlayer());
+        fluid.put(b,a);observe(b,a,"bucket_empty");
+        action("player-actions",e.getPlayer(),"bucket_use",e.getBucket().name(),"empty at "+b.getX()+","+b.getY()+","+b.getZ());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onBucketFill(PlayerBucketFillEvent e){
+        Block b=e.getBlock();observe(b,actor(e.getPlayer()),"bucket_fill");fluid.remove(b);
+        action("player-actions",e.getPlayer(),"bucket_use",e.getBucket().name(),"fill at "+b.getX()+","+b.getY()+","+b.getZ());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onFlow(BlockFromToEvent e){
+        Block from=e.getBlock(),to=e.getToBlock();
+        if(!liquid(from.getType()))return;
+        Actor a=fluid.get(from,from.getType()==Material.LAVA?"=lava":"=water");
+        fluid.put(to,a);observe(to,a,"liquid_flow");
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onIgnite(BlockIgniteEvent e){
+        Block from=e.getIgnitingBlock(),to=e.getBlock();
+        Actor a=switch(e.getCause().name()){
+            case "LIGHTNING"->Actor.natural("=lightning");
+            case "LAVA"->fluid.get(from,"=lava");
+            case "SPREAD"->fire.get(from,"=fire");
+            case "EXPLOSION"->Actor.natural("=explosion");
+            default->e.getPlayer()!=null?actor(e.getPlayer()):Actor.natural("="+e.getCause().name().toLowerCase(Locale.ROOT));
+        };
+        fire.put(to,a);observe(to,a,"fire_ignite");
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onSpread(BlockSpreadEvent e){
+        if(fireType(e.getNewState().getType())){
+            Actor a=fire.get(e.getSource(),"=fire");
+            fire.put(e.getBlock(),a);observe(e.getBlock(),a,"fire_spread");
+        }else block("natural",Actor.natural("=growth"),e.getBlock().getState(),e.getNewState(),"block_spread");
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onBurn(BlockBurnEvent e){
+        observe(e.getBlock(),fire.get(e.getIgnitingBlock(),"=fire"),"block_burn");
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onFade(BlockFadeEvent e){
+        Actor a=fireType(e.getBlock().getType())?fire.get(e.getBlock(),"=fire"):Actor.natural("=natural");
+        block("natural",a,e.getBlock().getState(),e.getNewState(),"block_fade");
+        fire.remove(e.getBlock());fluid.remove(e.getBlock());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onForm(BlockFormEvent e){block("natural",Actor.natural("=natural"),e.getBlock().getState(),e.getNewState(),"block_form");}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onGrow(BlockGrowEvent e){block("natural",Actor.natural("=growth"),e.getBlock().getState(),e.getNewState(),"block_grow");}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onEntityBlock(EntityChangeBlockEvent e){observe(e.getBlock(),actor(e.getEntity()),"entity_block_change");}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onEntityExplode(EntityExplodeEvent e){
+        if(!plugin.enabled("natural"))return;
+        Actor a=actor(e.getEntity());
+        for(Block b:e.blockList())observe(b,a,"explosion");
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onBlockExplode(BlockExplodeEvent e){
+        if(!plugin.enabled("natural"))return;
+        for(Block b:e.blockList())observe(b,Actor.natural("=explosion"),"explosion");
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onSign(SignChangeEvent e){
+        StringBuilder lines=new StringBuilder(e.getSide().name());
+        for(var line:e.lines())lines.append('\n').append(MiniMessage.miniMessage().serialize(line));
+        plugin.log("blocks",actor(e.getPlayer()),e.getBlock().getLocation(),"sign_change",e.getBlock().getType().name(),"","",lines.toString(),false);
+    }
+
+    private void watch(Inventory inv,Actor a,String cause,String source){
+        Location l=inv.getLocation();
+        if(l==null||l.getWorld()==null||inv.getHolder() instanceof Player)return;
+        OriginTracker.Key key=OriginTracker.Key.of(l);
+        PendingInventory prev=inventories.get(key);
+        if(prev!=null){
+            Actor merged=prev.actor().equals(a)&&prev.source().equals(source)?a:Actor.natural("=mixed");
+            inventories.put(key,new PendingInventory(prev.inventory(),prev.location(),prev.before(),merged,
+                prev.cause().equals(cause)?cause:"mixed",prev.source().equals(source)?source:"multiple"));
+            return;
+        }
+        if(inventories.size()>=2048){plugin.captureFailure(new IllegalStateException("Inventory buffer full"));return;}
+        if(inv.getSize()>256){plugin.captureFailure(new IllegalArgumentException("Inventory exceeds capture limit"));return;}
+        try{inventories.put(key,new PendingInventory(inv,l.clone(),Snapshots.copy(inv),a,cause,source));}
+        catch(RuntimeException|LinkageError e){plugin.captureFailure(e);return;}
+        if(!inventoryTask){inventoryTask=true;Bukkit.getScheduler().runTask(plugin,this::finishInventories);}
+    }
+    private void finishInventories(){
+        inventoryTask=false;
+        List<PendingInventory> changes=new ArrayList<>(inventories.values());inventories.clear();
+        for(PendingInventory p:changes){
+            Location l=p.location();
+            if(l.getWorld()==null||!l.getWorld().isChunkLoaded(l.getBlockX()>>4,l.getBlockZ()>>4))continue;
+            ItemStack[] after;
+            try{after=Snapshots.copy(p.inventory());}
+            catch(RuntimeException|LinkageError e){plugin.captureFailure(e);continue;}
+            if(Snapshots.same(p.before(),after))continue;
+            String evidence=detail(()->"cause="+p.cause()+"\nsource="+p.source()+"\n---before---\n"+Snapshots.inventory(p.before())+"\n---after---\n"+Snapshots.inventory(after));
+            plugin.log("containers",p.actor(),l,"container_change",p.inventory().getType().name(),"","",evidence,false);
+        }
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onClick(InventoryClickEvent e){
+        if(plugin.enabled("containers")&&e.getWhoClicked() instanceof Player p)
+            watch(e.getView().getTopInventory(),actor(p),"click",p.getUniqueId().toString());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onDrag(InventoryDragEvent e){
+        if(plugin.enabled("containers")&&e.getWhoClicked() instanceof Player p)
+            watch(e.getView().getTopInventory(),actor(p),"drag",p.getUniqueId().toString());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onMove(InventoryMoveItemEvent e){
+        if(!plugin.enabled("automatic-transfer")||!plugin.enabled("containers"))return;
+        Location l=e.getSource().getLocation(),initiator=e.getInitiator().getLocation();
+        if(l==null||initiator==null||l.getWorld()==null||initiator.getWorld()==null)return;
+        String type=initiator.getBlock().getType().name().toLowerCase(Locale.ROOT);
+        watch(e.getDestination(),Actor.natural("="+type),"automatic",
+            l.getWorld().getUID()+":"+l.getBlockX()+","+l.getBlockY()+","+l.getBlockZ());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onHopperPickup(InventoryPickupItemEvent e){
+        if(plugin.enabled("automatic-transfer")&&plugin.enabled("containers"))
+            watch(e.getInventory(),Actor.natural("=hopper"),"item_pickup",e.getItem().getUniqueId().toString());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onDispense(BlockDispenseEvent e){
+        if(plugin.enabled("automatic-transfer"))
+            plugin.log("automatic-transfer",Actor.natural("="+e.getBlock().getType().name().toLowerCase(Locale.ROOT)),e.getBlock().getLocation(),
+                "dispense_attempt",e.getItem().getType().name(),"","",detail(()->Snapshots.item(e.getItem())),false);
+    }
+    private void snapshot(Player p){
+        if(plugin.enabled("inventory-snapshot"))action("inventory-snapshot",p,"inventory_snapshot","PLAYER",
+            detail(()->Snapshots.inventory(p.getInventory().getContents())));
+    }
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void onClose(InventoryCloseEvent e){if(e.getPlayer() instanceof Player p)snapshot(p);}
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent e){action("sessions",e.getPlayer(),"join","","");}
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent e){
+        snapshot(e.getPlayer());action("sessions",e.getPlayer(),"quit","","");plugin.stopInspect(e.getPlayer().getUniqueId());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onChat(AsyncChatEvent e){
+        if(!plugin.enabled("chat"))return;
+        String message=MiniMessage.miniMessage().serialize(e.message());
+        Player p=e.getPlayer();
+        if(e.isAsynchronous())Bukkit.getScheduler().runTask(plugin,()->action("chat",p,"chat","",message));
+        else action("chat",p,"chat","",message);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onCommand(PlayerCommandPreprocessEvent e){
+        if(!plugin.excludedCommand(e.getMessage()))action("commands",e.getPlayer(),"command","",e.getMessage());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onTeleport(PlayerTeleportEvent e){
+        if(e.getTo()!=null)action("player-actions",e.getPlayer(),"teleport",e.getCause().name(),e.getFrom()+" -> "+e.getTo());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onMode(PlayerGameModeChangeEvent e){action("player-actions",e.getPlayer(),"game_mode",e.getNewGameMode().name(),e.getPlayer().getGameMode().name());}
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void onXp(PlayerExpChangeEvent e){action("player-actions",e.getPlayer(),"xp","",String.valueOf(e.getAmount()));}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onInteract(PlayerInteractEvent e){
+        if(e.getClickedBlock()!=null&&e.getAction()==Action.RIGHT_CLICK_BLOCK&&e.getHand()==org.bukkit.inventory.EquipmentSlot.HAND)
+            plugin.log("player-actions",actor(e.getPlayer()),e.getClickedBlock().getLocation(),"block_use",e.getClickedBlock().getType().name(),"","","",false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onConsume(PlayerItemConsumeEvent e){if(plugin.enabled("item-actions"))action("item-actions",e.getPlayer(),"consume",e.getItem().getType().name(),detail(()->Snapshots.item(e.getItem())));}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onDrop(PlayerDropItemEvent e){if(plugin.enabled("item-actions"))action("item-actions",e.getPlayer(),"drop_item",e.getItemDrop().getItemStack().getType().name(),detail(()->Snapshots.item(e.getItemDrop().getItemStack())));}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onPickup(EntityPickupItemEvent e){
+        if(plugin.enabled("item-actions")&&e.getEntity() instanceof Player p)
+            action("item-actions",p,"pickup_item",e.getItem().getItemStack().getType().name(),detail(()->Snapshots.item(e.getItem().getItemStack()))+"\nremaining="+e.getRemaining());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onCraft(CraftItemEvent e){
+        if(plugin.enabled("item-actions")&&e.getWhoClicked() instanceof Player p)
+            action("item-actions",p,"craft_attempt",e.getRecipe().getResult().getType().name(),detail(()->Snapshots.item(e.getRecipe().getResult())));
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onSmith(SmithItemEvent e){
+        if(plugin.enabled("item-actions")&&e.getWhoClicked() instanceof Player p)
+            action("item-actions",p,"smith_attempt","",detail(()->Snapshots.item(e.getCurrentItem())));
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onEnchant(EnchantItemEvent e){
+        if(plugin.enabled("item-actions"))action("item-actions",e.getEnchanter(),"enchant",e.getItem().getType().name(),e.getEnchantsToAdd().toString());
+    }
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void onExtract(FurnaceExtractEvent e){action("item-actions",e.getPlayer(),"furnace_extract",e.getItemType().name(),String.valueOf(e.getItemAmount()));}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onDeath(PlayerDeathEvent e){
+        if(plugin.enabled("player-actions"))action("player-actions",e.getEntity(),"death","PLAYER",e.deathMessage()==null?"":MiniMessage.miniMessage().serialize(e.deathMessage()));
+        snapshot(e.getEntity());
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onEntityDeath(EntityDeathEvent e){
+        if(!plugin.enabled("entities")||e.getEntity() instanceof Player)return;
+        LivingEntity entity=e.getEntity();
+        Entity cause=e.getDamageSource().getCausingEntity();
+        Actor a=cause==null?Actor.natural("="+e.getDamageSource().getDamageType().getKey().getKey()):actor(cause);
+        plugin.log("entities",a,entity.getLocation(),"entity_death",entity.getType().name(),"","",detail(()->Snapshots.entity(entity)),false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onSpawn(CreatureSpawnEvent e){
+        if(plugin.enabled("entities"))
+            plugin.log("entities",Actor.natural("="+e.getSpawnReason().name().toLowerCase(Locale.ROOT)),e.getLocation(),"entity_spawn",e.getEntityType().name(),"","",e.getEntity().getUniqueId().toString(),false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onStructure(StructureGrowEvent e){
+        if(!plugin.enabled("natural"))return;
+        Actor a=e.getPlayer()==null?Actor.natural("=tree"):actor(e.getPlayer());
+        for(BlockState state:e.getBlocks())block("natural",a,state.getBlock().getState(),state,"tree_grow");
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onCrafter(CrafterCraftEvent e){
+        if(plugin.enabled("automatic-transfer"))plugin.log("automatic-transfer",Actor.natural("=crafter"),e.getBlock().getLocation(),"crafter_attempt",e.getResult().getType().name(),"","",detail(()->Snapshots.item(e.getResult())),false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onMend(PlayerItemMendEvent e){if(plugin.enabled("item-actions"))action("item-actions",e.getPlayer(),"item_mend",e.getItem().getType().name(),"repair="+e.getRepairAmount()+"\n"+detail(()->Snapshots.item(e.getItem())));}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onShoot(EntityShootBowEvent e){if(e.getEntity() instanceof Player p&&plugin.enabled("item-actions"))action("item-actions",p,"shoot",e.getProjectile().getType().name(),detail(()->Snapshots.item(e.getConsumable())));}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onEntityPlace(EntityPlaceEvent e){
+        if(plugin.enabled("entities"))plugin.log("entities",actor(e.getPlayer()),e.getEntity().getLocation(),"entity_place",e.getEntityType().name(),"","",detail(()->Snapshots.entity(e.getEntity())),false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onHangingPlace(HangingPlaceEvent e){
+        if(plugin.enabled("entities"))plugin.log("entities",actor(e.getPlayer()),e.getEntity().getLocation(),"hanging_place",e.getEntity().getType().name(),"","",detail(()->Snapshots.entity(e.getEntity())),false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onHangingBreak(HangingBreakByEntityEvent e){
+        if(plugin.enabled("entities"))plugin.log("entities",actor(e.getRemover()),e.getEntity().getLocation(),"hanging_break",e.getEntity().getType().name(),"","",detail(()->Snapshots.entity(e.getEntity())),false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onTame(EntityTameEvent e){action("entities",e.getEntity(),"tame",e.getEntityType().name(),e.getOwner().getUniqueId().toString());}
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onBreed(EntityBreedEvent e){action("entities",e.getEntity(),"breed",e.getEntityType().name(),e.getBreeder()==null?"":e.getBreeder().getUniqueId().toString());}
+}

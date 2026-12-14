@@ -1,0 +1,40 @@
+server-id: survival-1
+database:
+  type: sqlite
+  mysql:
+    host: localhost
+    port: 3306
+    database: artprotect
+    user: artprotect
+    password: ''
+    ssl-mode: REQUIRED
+storage:
+  max-pending: 8192
+  batch-size: 256
+  flush-ms: 250
+  mirror-ms: 2000
+logs:
+  blocks: true
+  natural: true
+  chat: true
+  commands: true
+  sessions: true
+  player-actions: true
+  entities: true
+  item-actions: true
+  containers: true
+  automatic-transfer: false
+  inventory-snapshot: false
+  economy: false
+  custom-content: true
+  shop: true
+exclusions:
+  worlds: []
+  actors: []
+  materials: []
+  entities: []
+  actions: []
+  command-prefixes: [/login, /register, /l, /reg, /changepassword]
+repair:
+  enabled: false
+  materials: [STONE, COBBLESTONE, DIRT, GRASS_BLOCK, NETHERRACK, DEEPSLATE, ANDESITE, DIORITE, GRANITE]
