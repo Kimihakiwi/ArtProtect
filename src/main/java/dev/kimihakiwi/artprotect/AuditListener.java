@@ -24,6 +24,8 @@ import static dev.kimihakiwi.artprotect.OriginTracker.Actor;
 
 final class AuditListener implements Listener {
     private final ArtProtect plugin;
+    private final TransferObserver transfers;
+    private final ContainerSession containerSessions;
     private final OriginTracker fire=new OriginTracker(50_000,600_000);
     private final OriginTracker fluid=new OriginTracker(50_000,600_000);
     private final Map<OriginTracker.Key,PendingBlock> naturalChanges=new HashMap<>();
@@ -34,7 +36,7 @@ final class AuditListener implements Listener {
     private final Map<OriginTracker.Key,SpecialChange> special=new HashMap<>();
     private boolean blockTask,inventoryTask,specialTask;
 
-    AuditListener(ArtProtect plugin){this.plugin=plugin;}
+    AuditListener(ArtProtect plugin){this.plugin=plugin;this.transfers=new TransferObserver(plugin);this.containerSessions=new ContainerSession(plugin);}
     static Actor actor(Entity entity){
         if(entity==null)return Actor.natural("=unknown");
         if(entity instanceof Player p)return new Actor(p.getUniqueId().toString(),p.getName());
@@ -60,7 +62,7 @@ final class AuditListener implements Listener {
     private void observe(Block block,Actor source,String action){
         if(!plugin.enabled("natural"))return;
         Location location=block.getLocation();
-        plugin.invalidate(location);
+        transfers.touch(location);containerSessions.invalidate(location);plugin.invalidate(location);
         OriginTracker.Key key=OriginTracker.Key.of(location);
         PendingBlock prev=naturalChanges.get(key);
         if(prev!=null){
@@ -97,9 +99,11 @@ final class AuditListener implements Listener {
     public void onPlace(BlockPlaceEvent e){
         if(!e.canBuild())return;
         Block placed=e.getBlockPlaced();
+        transfers.touch(placed.getLocation());containerSessions.invalidate(placed.getLocation());
+        plugin.invalidate(placed.getLocation());
         if(e instanceof BlockMultiPlaceEvent multi){
             for(BlockState old:multi.getReplacedBlockStates()){
-                Block b=old.getBlock();fire.remove(b);fluid.remove(b);
+                Block b=old.getBlock();transfers.touch(b.getLocation());containerSessions.invalidate(b.getLocation());plugin.invalidate(b.getLocation());fire.remove(b);fluid.remove(b);
                 block("blocks",actor(e.getPlayer()),old,b.getState(),"block_multi_place");
             }
         }else{
@@ -111,6 +115,7 @@ final class AuditListener implements Listener {
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onBreak(BlockBreakEvent e){
         Block b=e.getBlock();
+        transfers.touch(b.getLocation());containerSessions.invalidate(b.getLocation());plugin.invalidate(b.getLocation());
         fire.remove(b);fluid.remove(b);
         if(!plugin.enabled("blocks"))return;
         BlockState old=b.getState();
@@ -264,7 +269,10 @@ final class AuditListener implements Listener {
         }
         if(inventories.size()>=2048){plugin.captureFailure(new IllegalStateException("Inventory buffer full"));return;}
         if(inv.getSize()>256){plugin.captureFailure(new IllegalArgumentException("Inventory exceeds capture limit"));return;}
-        try{inventories.put(key,new PendingInventory(inv,l.clone(),Snapshots.copy(inv),a,cause,source));}
+        try{
+            inventories.put(key,new PendingInventory(inv,l.clone(),Snapshots.copy(inv),a,cause,source));
+            if(plugin.layoutRepairEnabled())plugin.invalidate(l);
+        }
         catch(RuntimeException|LinkageError e){plugin.captureFailure(e);return;}
         if(!inventoryTask){inventoryTask=true;Bukkit.getScheduler().runTask(plugin,this::finishInventories);}
     }
@@ -280,24 +288,31 @@ final class AuditListener implements Listener {
             if(Snapshots.same(p.before(),after))continue;
             String evidence=detail(()->"cause="+p.cause()+"\nsource="+p.source()+"\n---net-delta---"+Snapshots.delta(p.before(),after)+"\n---before---\n"+Snapshots.inventory(p.before())+"\n---after---\n"+Snapshots.inventory(after));
             plugin.log("containers",p.actor(),l,"container_change",p.inventory().getType().name(),"","",evidence,false);
+
         }
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onClick(InventoryClickEvent e){
+        transfers.touch(e.getView().getTopInventory());
         if(plugin.enabled("containers")&&e.getWhoClicked() instanceof Player p)
             watch(e.getView().getTopInventory(),actor(p),"click",p.getUniqueId().toString());
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onDrag(InventoryDragEvent e){
+        transfers.touch(e.getView().getTopInventory());
         if(plugin.enabled("containers")&&e.getWhoClicked() instanceof Player p)
             watch(e.getView().getTopInventory(),actor(p),"drag",p.getUniqueId().toString());
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onMove(InventoryMoveItemEvent e){
+        if(plugin.layoutRepairEnabled()){
+            for(Inventory inv:List.of(e.getSource(),e.getDestination())){Location l=inv.getLocation();if(l!=null&&l.getWorld()!=null){containerSessions.invalidate(l);plugin.invalidate(l);}}
+        }
         if(!plugin.enabled("automatic-transfer")||!plugin.enabled("containers"))return;
         Location l=e.getSource().getLocation(),initiator=e.getInitiator().getLocation(),destination=e.getDestination().getLocation();
-        if(l==null||initiator==null||destination==null||l.getWorld()==null||initiator.getWorld()==null||destination.getWorld()==null)return;
+        if(l==null||initiator==null||destination==null||l.getWorld()==null||initiator.getWorld()==null||destination.getWorld()==null){transfers.touch(e.getSource());transfers.touch(e.getDestination());return;}
         String type=initiator.getBlock().getType().name().toLowerCase(Locale.ROOT);
+        try{transfers.observe(e,Actor.natural("="+type));}catch(RuntimeException|LinkageError error){plugin.captureFailure(error);}
         plugin.log("automatic-transfer",Actor.natural("="+type),destination,"transfer_attempt",e.getItem().getType().name(),"","",
             detail(()->"from="+position(l)+"\nto="+position(destination)+"\ninitiator="+position(initiator)+"\nrequested="+Snapshots.item(e.getItem())),false);
         watch(e.getDestination(),Actor.natural("="+type),"automatic",
@@ -306,11 +321,15 @@ final class AuditListener implements Listener {
     private static String position(Location l){return l.getWorld().getUID()+":"+l.getBlockX()+","+l.getBlockY()+","+l.getBlockZ();}
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onHopperPickup(InventoryPickupItemEvent e){
+        transfers.touch(e.getInventory());
+        containerSessions.invalidate(e.getInventory().getLocation());
+        Location l=e.getInventory().getLocation();if(plugin.layoutRepairEnabled()&&l!=null&&l.getWorld()!=null)plugin.invalidate(l);
         if(plugin.enabled("automatic-transfer")&&plugin.enabled("containers"))
             watch(e.getInventory(),Actor.natural("=hopper"),"item_pickup",e.getItem().getUniqueId().toString());
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onDispense(BlockDispenseEvent e){
+        transfers.touch(e.getBlock().getLocation());
         if(plugin.enabled("automatic-transfer"))
             plugin.log("automatic-transfer",Actor.natural("="+e.getBlock().getType().name().toLowerCase(Locale.ROOT)),e.getBlock().getLocation(),
                 "dispense_attempt",e.getItem().getType().name(),"","",detail(()->Snapshots.item(e.getItem())),false);
@@ -320,12 +339,14 @@ final class AuditListener implements Listener {
             detail(()->Snapshots.inventory(p.getInventory().getContents())));
     }
     @EventHandler(priority=EventPriority.MONITOR)
-    public void onClose(InventoryCloseEvent e){if(e.getPlayer() instanceof Player p)snapshot(p);}
+    public void onOpen(InventoryOpenEvent e){if(!e.isCancelled()&&e.getPlayer() instanceof Player p){transfers.touch(e.getInventory());containerSessions.open(e.getInventory(),p);}}
+    @EventHandler(priority=EventPriority.MONITOR)
+    public void onClose(InventoryCloseEvent e){if(e.getPlayer() instanceof Player p){transfers.touch(e.getInventory());containerSessions.close(e.getInventory(),p);snapshot(p);}}
     @EventHandler(priority=EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent e){action("sessions",e.getPlayer(),"join","","");}
     @EventHandler(priority=EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent e){
-        snapshot(e.getPlayer());action("sessions",e.getPlayer(),"quit","","");plugin.stopInspect(e.getPlayer().getUniqueId());
+        containerSessions.forget(e.getPlayer().getUniqueId());snapshot(e.getPlayer());action("sessions",e.getPlayer(),"quit","","");plugin.stopInspect(e.getPlayer().getUniqueId());
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onChat(AsyncChatEvent e){
@@ -405,6 +426,7 @@ final class AuditListener implements Listener {
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onCrafter(CrafterCraftEvent e){
+        transfers.touch(e.getBlock().getLocation());
         if(plugin.enabled("automatic-transfer"))plugin.log("automatic-transfer",Actor.natural("=crafter"),e.getBlock().getLocation(),"crafter_attempt",e.getResult().getType().name(),"","",detail(()->Snapshots.item(e.getResult())),false);
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)

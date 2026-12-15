@@ -121,6 +121,10 @@ final class Snapshots {
             .append("\nrotation=").append(entity.getLocation().getYaw()).append(',').append(entity.getLocation().getPitch());
         if(entity instanceof LivingEntity living){
             text.append("\nhealth=").append(living.getHealth());
+            text.append("\npickup=").append(living.getCanPickupItems());
+            text.append("\ncollidable=").append(living.isCollidable());
+            text.append("\ninvisible=").append(living.isInvisible());
+            for(var effect:living.getActivePotionEffects())text.append("\neffect=").append(effect.getType().getKey()).append(',').append(effect.getAmplifier()).append(',').append(effect.getDuration());
             EntityEquipment equipment=living.getEquipment();
             if(equipment!=null){
                 text.append("\nmain=").append(item(equipment.getItemInMainHand()));
@@ -128,6 +132,7 @@ final class Snapshots {
                 text.append("\narmor=").append(inventory(equipment.getArmorContents()));
             }
         }
+        if(entity instanceof org.bukkit.entity.Ageable ageable)text.append("\nage=").append(ageable.getAge()).append("\nageLocked=").append(ageable.getAgeLock());
         if(entity instanceof Tameable tame){
             text.append("\ntamed=").append(tame.isTamed());
             if(tame.getOwner()!=null)text.append("\nowner=").append(tame.getOwner().getUniqueId());

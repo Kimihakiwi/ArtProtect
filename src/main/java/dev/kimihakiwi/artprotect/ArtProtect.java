@@ -27,7 +27,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private final AtomicLong captureErrors=new AtomicLong();
     private final AtomicLong lastCaptureWarning=new AtomicLong();
     private Set<String> groups=Set.of(),worlds=Set.of(),actors=Set.of(),materials=Set.of(),entities=Set.of(),actions=Set.of(),commands=Set.of(),repairMaterials=Set.of();
-    private boolean repairEnabled,signRepairEnabled,repairBlocked;
+    private boolean repairEnabled,signRepairEnabled,layoutRepairEnabled,repairBlocked;
     private int retentionDays;
     private volatile boolean operational;
 
@@ -56,6 +56,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             actions=list("exclusions.actions");commands=list("exclusions.command-prefixes");
             repairMaterials=list("repair.materials");repairEnabled=getConfig().getBoolean("repair.enabled");
             signRepairEnabled=getConfig().getBoolean("repair.sign-metadata");
+            layoutRepairEnabled=getConfig().getBoolean("repair.container-layout");
             retentionDays=bounded("storage.retention-days",0,3650);
             journal=new Journal(getDataFolder().toPath().resolve("journal.db"),remote,bounded("storage.max-pending",256,65536),
                 bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger());
@@ -191,6 +192,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     boolean canRepair(Player p){return p.isOnline()&&(p.hasPermission("artprotect.admin")||p.hasPermission("artprotect.repair"));}
     boolean isRepairEnabled(){return repairEnabled;}
     boolean signRepairEnabled(){return signRepairEnabled;}
+    boolean layoutRepairEnabled(){return layoutRepairEnabled;}
     void blockRepairs(){repairBlocked=true;}
     private long retentionCutoff(){return System.currentTimeMillis()-retentionDays*86_400_000L;}
     boolean allowed(Material m){return m.isAir()||Set.of("STONE","COBBLESTONE","DIRT","GRASS_BLOCK","NETHERRACK","DEEPSLATE","ANDESITE","DIORITE","GRANITE").contains(m.name())&&repairMaterials.contains(normal(m.name()));}

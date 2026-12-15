@@ -399,7 +399,7 @@ final class Journal implements AutoCloseable {
     long recovered(){return recovered;}
     long unresolvedAtStartup(){return unresolvedAtStartup;}
 
-    private static final String UNRESOLVED=" FROM "+TABLE+" i WHERE i.action_name='repair_intent' AND NOT EXISTS (SELECT 1 FROM "+TABLE+" r WHERE r.node_id=i.node_id AND r.action_name IN ('repair','repair_sign','repair_skipped','repair_ack') AND (instr(char(10)||r.detail_data||char(10),char(10)||'intent='||i.event_id||char(10))>0))";
+    private static final String UNRESOLVED=" FROM "+TABLE+" i WHERE i.action_name='repair_intent' AND NOT EXISTS (SELECT 1 FROM "+TABLE+" r WHERE r.node_id=i.node_id AND r.action_name IN ('repair','repair_sign','repair_layout','repair_skipped','repair_ack') AND (instr(char(10)||r.detail_data||char(10),char(10)||'intent='||i.event_id||char(10))>0))";
     static long countUnresolved(Connection c)throws SQLException{
         try(Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT COUNT(*)"+UNRESOLVED)){return r.next()?r.getLong(1):0;}
     }

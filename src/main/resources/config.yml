@@ -39,4 +39,5 @@ exclusions:
 repair:
   enabled: false
   sign-metadata: false
+  container-layout: false
   materials: [STONE, COBBLESTONE, DIRT, GRASS_BLOCK, NETHERRACK, DEEPSLATE, ANDESITE, DIORITE, GRANITE]
