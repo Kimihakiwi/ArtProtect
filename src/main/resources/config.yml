@@ -29,6 +29,7 @@ logs:
   economy: false
   custom-content: true
   shop: true
+  teleport-suspicion: false
 exclusions:
   worlds: []
   actors: []
@@ -41,3 +42,11 @@ repair:
   sign-metadata: false
   container-layout: false
   materials: [STONE, COBBLESTONE, DIRT, GRASS_BLOCK, NETHERRACK, DEEPSLATE, ANDESITE, DIORITE, GRANITE]
+economy:
+  vault-polling:
+    enabled: false
+    interval-ticks: 20
+    players-per-pass: 5
+teleport-suspicion:
+  window-seconds: 30
+  radius: 8

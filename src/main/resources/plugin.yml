@@ -1,10 +1,10 @@
 name: ArtProtect
-version: 0.4.1-dev
+version: 0.5.0-dev
 main: dev.kimihakiwi.artprotect.ArtProtect
 api-version: '1.21'
 author: Kimihakiwi
 description: Independent Minecraft audit and recovery
-softdepend: [Vault, ExcellentEconomy, Nexo, ItemsAdder, EconomyShopGUI, EconomyShopGUI-Premium, WorldEdit, FastAsyncWorldEdit]
+softdepend: [Vault, ExcellentEconomy, Nexo, ItemsAdder, EconomyShopGUI, EconomyShopGUI-Premium, WorldEdit, FastAsyncWorldEdit, Essentials, CMI]
 libraries:
   - org.xerial:sqlite-jdbc:3.47.2.0
   - com.mysql:mysql-connector-j:9.2.0
@@ -23,6 +23,7 @@ permissions:
       artprotect.detail: true
       artprotect.network: true
       artprotect.export: true
+      artprotect.alert: true
   artprotect.lookup:
     default: op
   artprotect.inspect:
@@ -36,4 +37,6 @@ permissions:
   artprotect.network:
     default: op
   artprotect.export:
+    default: op
+  artprotect.alert:
     default: op

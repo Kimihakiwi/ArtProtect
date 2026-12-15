@@ -21,6 +21,10 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private Journal journal;
     private ArtProtectAPI api;
     private RepairEngine repairs;
+    private VaultMonitor vault;
+    private TeleportWatch teleportWatch;
+    private boolean vaultPolling;
+    private int vaultTicks,vaultBatch,teleportSeconds,teleportRadius;
     private String node;
     private final Set<UUID> inspectors=new HashSet<>();
     private final Map<OriginTracker.Key,String> latest=new LinkedHashMap<>(128,0.75f,true);
@@ -35,6 +39,17 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     @Override public void onEnable(){
         saveDefaultConfig();
         try{
+            try{
+                int added=ConfigUpgrade.merge(getDataFolder().toPath().resolve("config.yml"),getResource("config.yml"));
+                if(added>0){reloadConfig();getLogger().info("Added missing config keys: "+added);}
+            }catch(IllegalArgumentException e){getLogger().warning("Configuration merge skipped; original retained. Add missing defaults manually if needed.");}
+            catch(java.io.IOException e){throw new IllegalStateException("Cannot safely read or update config.yml",e);}
+            catch(org.bukkit.configuration.InvalidConfigurationException e){throw new IllegalArgumentException("Invalid config.yml YAML",e);}
+            vaultPolling=flag("economy.vault-polling.enabled");
+            vaultTicks=bounded("economy.vault-polling.interval-ticks",20,1200);
+            vaultBatch=bounded("economy.vault-polling.players-per-pass",1,20);
+            teleportSeconds=bounded("teleport-suspicion.window-seconds",1,120);
+            teleportRadius=bounded("teleport-suspicion.radius",1,32);
             node=required("server-id","[A-Za-z0-9_.-]{1,64}");
             String type=required("database.type","(?i)(sqlite|mysql|h2)").toLowerCase(Locale.ROOT);
             if(type.equals("h2"))getLogger().warning("Legacy h2 setting uses SQLite; H2 is not implemented.");
@@ -48,16 +63,16 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 remote=new Journal.Remote("jdbc:mysql://"+host+":"+bounded("database.mysql.port",1,65535)+"/"+database+"?sslMode="+ssl,user,password);
             }
             Set<String> g=new HashSet<>();
-            for(String key:List.of("blocks","natural","chat","commands","sessions","player-actions","entities","item-actions","containers","automatic-transfer","inventory-snapshot","economy","custom-content","shop")){
-                if(getConfig().getBoolean("logs."+key))g.add(key);
+            for(String key:List.of("blocks","natural","chat","commands","sessions","player-actions","entities","item-actions","containers","automatic-transfer","inventory-snapshot","economy","custom-content","shop","teleport-suspicion")){
+                if(flag("logs."+key))g.add(key);
             }
             groups=Set.copyOf(g);
             worlds=list("exclusions.worlds");actors=list("exclusions.actors");
             materials=list("exclusions.materials");entities=list("exclusions.entities");
             actions=list("exclusions.actions");commands=list("exclusions.command-prefixes");
-            repairMaterials=list("repair.materials");repairEnabled=getConfig().getBoolean("repair.enabled");
-            signRepairEnabled=getConfig().getBoolean("repair.sign-metadata");
-            layoutRepairEnabled=getConfig().getBoolean("repair.container-layout");
+            repairMaterials=list("repair.materials");repairEnabled=flag("repair.enabled");
+            signRepairEnabled=flag("repair.sign-metadata");
+            layoutRepairEnabled=flag("repair.container-layout");
             retentionDays=bounded("storage.retention-days",0,3650);
             journal=new Journal(getDataFolder().toPath().resolve("journal.db"),remote,bounded("storage.max-pending",256,65536),
                 bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger());
@@ -80,7 +95,12 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 getServer().getPluginManager().registerEvents(new AuditListener(this),this);
                 getServer().getPluginManager().registerEvents(this,this);
                 api=new ArtProtectAPI(this);
+                if(enabled("teleport-suspicion")){
+                    teleportWatch=new TeleportWatch(this,teleportSeconds,teleportRadius);
+                    getServer().getPluginManager().registerEvents(teleportWatch,this);
+                }
                 new OptionalHooks(this,api).register();
+                if(vaultPolling&&enabled("economy")){vault=new VaultMonitor(this,api,vaultBatch);vault.start(vaultTicks);}
                 getServer().getServicesManager().register(ArtProtectAPI.class,api,this,ServicePriority.Normal);
                 getLogger().info("ArtProtect audit journal ready. Paper "+Bukkit.getMinecraftVersion()+".");
             });
@@ -93,6 +113,12 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         return s;
     }
 
+    private boolean flag(String path){
+        Object raw=getConfig().get(path);
+        if(!(raw instanceof Boolean b))throw new IllegalArgumentException("Expected boolean: "+path);
+        return b;
+    }
+
     private int bounded(String path,int min,int max){
         Object raw=getConfig().get(path);
         if(!(raw instanceof Integer i)||i<min||i>max)throw new IllegalArgumentException("Invalid configuration: "+path);
@@ -100,6 +126,8 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     }
 
     private Set<String> list(String path){
+        Object raw=getConfig().get(path);
+        if(!(raw instanceof List<?> values)||values.stream().anyMatch(v->!(v instanceof String)))throw new IllegalArgumentException("Expected string list: "+path);
         Set<String> result=new HashSet<>();
         for(String s:getConfig().getStringList(path))if(!s.isBlank())result.add(normal(s.trim()));
         return Set.copyOf(result);
@@ -109,6 +137,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private static String material(String s){return normal(s).replace("minecraft:","").split("\\[",2)[0];}
     boolean enabled(String category){return operational&&groups.contains(category);}
     String node(){return node;}
+    TeleportWatch teleportWatch(){return teleportWatch;}
 
     boolean excludedCommand(String text){
         String first=normal(text.trim().split("\\s+",2)[0]);
@@ -182,7 +211,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         if(journal!=null)journal.close();
     }
 
-    void stopInspect(UUID id){inspectors.remove(id);if(repairs!=null)repairs.forget(id);}
+    void stopInspect(UUID id){if(vault!=null)vault.forget(id);inspectors.remove(id);if(repairs!=null)repairs.forget(id);}
     void invalidate(Location l){remember(l,"unverified");}
     boolean readyForRepair(){
         Journal.Status s=journal.status();

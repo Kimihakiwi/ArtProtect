@@ -2,6 +2,7 @@ package dev.kimihakiwi.artprotect;
 
 import java.lang.reflect.Method;
 import java.util.UUID;
+import java.util.Set;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.entity.Entity;
@@ -49,6 +50,29 @@ final class OptionalHooks implements Listener {
     }
 
     void register(){
+        if(plugin.teleportWatch()!=null){
+            bind("Essentials","net.essentialsx.api.v2.events.TeleportRequestResponseEvent",event->{
+                Method requester=event.getMethod("getRequester"),requestee=event.getMethod("getRequestee"),accept=event.getMethod("isAccept"),request=event.getMethod("getTpaRequest");
+                Method uuid=requester.getReturnType().getMethod("getUUID"),here=request.getReturnType().getMethod("isHere");
+                return value->{
+                    if(value.isAsynchronous()||!Boolean.TRUE.equals(accept.invoke(value)))return;
+                    UUID sender=(UUID)uuid.invoke(requester.invoke(value)),receiver=(UUID)uuid.invoke(requestee.invoke(value));
+                    boolean pull=Boolean.TRUE.equals(here.invoke(request.invoke(value)));
+                    plugin.teleportWatch().accepted(pull?receiver:sender,pull?sender:receiver);
+                };
+            });
+            bind("CMI","com.Zrips.CMI.events.CMIPlayerTeleportRequestEvent",event->{
+                Method offer=event.getMethod("getWhoOffers"),recipient=event.getMethod("getWhoAccepts"),type=event.getMethod("getAction");
+                return value->{
+                    if(value.isAsynchronous())return;
+                    String action=String.valueOf(type.invoke(value));
+                    if(!Set.of("tpa","tpahere").contains(action))return;
+                    Player from=(Player)offer.invoke(value),to=(Player)recipient.invoke(value);
+                    if(from!=null&&to!=null)plugin.log("teleport-suspicion",AuditListener.actor(from),from.getLocation(),"tpa_request","PLAYER","","",
+                        "provider=CMI\nkind="+action+"\nrecipient="+to.getUniqueId()+"\nrecipient_name="+to.getName()+"\nrequest_only=true",false);
+                };
+            });
+        }
         String n="com.nexomc.nexo.api.events.";
         bind("Nexo",n+"custom_block.NexoBlockPlaceEvent",custom("nexo_block_place","getBlock",true));
         bind("Nexo",n+"custom_block.NexoBlockBreakEvent",custom("nexo_block_break","getBlock",true));
