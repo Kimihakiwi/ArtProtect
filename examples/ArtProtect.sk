@@ -1,0 +1,14 @@
+command /apdiamondcheck:
+    permission: artprotect.lookup
+    executable by: players
+    trigger:
+        make player execute command "/artprotect lookup item:diamond qty:1-64 t:1h"
+
+command /aprepairpreview <text>:
+    permission: artprotect.repair
+    executable by: players
+    trigger:
+        if arg-1 matches "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$":
+            make player execute command "/artprotect rollback %arg-1%"
+        else:
+            send "&c유효한 기록 UUID를 입력하세요." to player

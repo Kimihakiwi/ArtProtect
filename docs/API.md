@@ -1,0 +1,18 @@
+# ArtProtect API — 0.7.0-dev
+
+Use the ArtProtect artifact as a provided dependency and declare the dependency in your plugin metadata. Obtain the registered service after ArtProtect finishes journal initialization. `lookup`, `lookupNetwork`, `record` and `recordDurable` remain available. All repair APIs are restricted to the existing experimental repair engine.
+
+```java
+ArtProtectAPI api = Bukkit.getServicesManager().load(ArtProtectAPI.class);
+if (api == null) return;
+ItemFilter items = new ItemFilter("diamond_sword", "왕의 검", null, "sharpness", 1, 1);
+AuditQuery query = new AuditQuery(null, api.serverId(), null, null, "drop_item", null,
+    System.currentTimeMillis() - 3600000L, null, null, null, 0, 10, 0, null, null, items);
+api.lookup(query).thenAccept(records -> { /* immutable records; no Bukkit world access here */ });
+```
+
+Call `previewRepair(operatorUuid, recordId)` on the Paper main thread. It returns `CompletableFuture<RepairPreview>`; the operator receives the same preview as the command. Show the returned token and require explicit operator confirmation. On a later main-thread action call `applyRepair(operatorUuid, token)`. Both require an online operator with repair permission; the token expires in 60 seconds and is bound to that player. Do not automatically apply or retry. The `readyToApply` flag is a snapshot, not permission to bypass confirmation. The result contains status, count of locally committed changes, count of verified world changes and planned count. `UNCERTAIN` means a mutation or commit may have partially succeeded; inspect `/ap intents` and the world before proceeding. Futures may complete exceptionally on shutdown, supersession, permission denial or missing preview. Never call `join` or `get` on the server thread. Callbacks should be short; schedule any further work on the appropriate thread. No item restoration, offline/historical rollback, or guarantees about world persistence are added by the API.
+
+## Skript command wrapper
+
+Copy `examples/ArtProtect.sk` to `plugins/Skript/scripts/` and run `/sk reload ArtProtect`. `/apdiamondcheck` looks for diamond stacks recorded during the past hour. `/aprepairpreview <record UUID>` requests the normal rollback preview, never confirms it. Use the normal `/ap apply <token>` command only after verifying the preview. The example is based on the supplied Skript 2.16.2 syntax; in-server parser/reload verification remains necessary. No skript-reflect dependency or native addon syntax is assumed.

@@ -242,6 +242,11 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     }
     void sync(Runnable r){if(isEnabled())Bukkit.getScheduler().runTask(this,r);}
     private void error(CommandSender sender){sender.sendMessage("ArtProtect: lookup failed or journal busy.");}
+    private void error(CommandSender sender,Throwable failure){
+        Throwable cause=failure instanceof CompletionException&&failure.getCause()!=null?failure.getCause():failure;
+        if(cause instanceof ItemFilter.ScanLimit)sender.sendMessage("ArtProtect: item search limit reached; narrow t:, u:, a: or r:.");
+        else error(sender);
+    }
     private void show(CommandSender sender,List<AuditRecord> records){
         if(records.isEmpty()){sender.sendMessage("ArtProtect: no matching records.");return;}
         for(AuditRecord r:records){
@@ -268,7 +273,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         if(!operational&&!Set.of("help","stats","status").contains(sub)){sender.sendMessage("ArtProtect: journal not ready.");return true;}
         try{
             switch(sub){
-                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap markers | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h] | /ap intents | /ap ack-intent <uuid> confirm | /ap retention");
+                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | item:<material> name:<text> lore:<text> ench:<key> qty:<1-64> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap markers | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h] | /ap intents | /ap ack-intent <uuid> confirm | /ap retention");
                 case "stats","status"->{
                     if(!permit(sender,"status"))return true;
                     if(journal==null){sender.sendMessage("ArtProtect: journal unavailable.");return true;}
@@ -323,14 +328,14 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 case "lookup","l"->{
                     if(!permit(sender,"lookup"))return true;
                     AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),false);
-                    lookup(q).whenComplete((rows,failure)->sync(()->{if(failure!=null)error(sender);else show(sender,rows);}));
+                    lookup(q).whenComplete((rows,failure)->sync(()->{if(failure!=null)error(sender,failure);else show(sender,rows);}));
                 }
                 case "export"->{
                     if(!permit(sender,"export"))return true;
                     AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),false);
-                    AuditQuery page=new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),200,q.offset()*20,q.evidence(),q.bounds());
+                    AuditQuery page=new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),200,q.offset()*20,q.evidence(),q.bounds(),q.itemFilter());
                     journal.export(page,getDataFolder().toPath().resolve("exports")).whenComplete((file,failure)->sync(()->{
-                        if(failure!=null){error(sender);return;}
+                        if(failure!=null){error(sender,failure);return;}
                         sender.sendMessage("ArtProtect: export saved to exports/"+file.getFileName());
                     }));
                 }
@@ -338,7 +343,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     if(!permit(sender,"network"))return true;
                     AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),true);
                     sender.sendMessage("ArtProtect: committed MySQL mirror records only; recent local records may be absent.");
-                    journal.networkLookup(q).whenComplete((rows,failure)->sync(()->{if(failure!=null)error(sender);else show(sender,rows);}));
+                    journal.networkLookup(q).whenComplete((rows,failure)->sync(()->{if(failure!=null)error(sender,failure);else show(sender,rows);}));
                 }
                 case "plan"->{
                     if(!permit(sender,"repair"))return true;
@@ -346,7 +351,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),false);
                     if((q.x()==null&&q.bounds()==null)||q.radius()>64||q.actor()==null||q.offset()!=0||q.since()<System.currentTimeMillis()-86_400_000L-1000L)
                         throw new IllegalArgumentException("Plan requires u:<player>, r:0..64 or #we, time <= 24h and page 1");
-                    repairs.preview(p,new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),101,0,q.evidence(),q.bounds()),null,false);
+                    repairs.preview(p,new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),101,0,q.evidence(),q.bounds(),q.itemFilter()),null,false);
                 }
                 case "markers"->{
                     if(!permit(sender,"repair"))return true;
@@ -386,6 +391,20 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         return true;
     }
 
+    CompletableFuture<RepairPreview> previewRepair(UUID operator,String recordId){
+        if(!Bukkit.isPrimaryThread()||!operational||repairs==null)return CompletableFuture.failedFuture(new IllegalStateException("Call repair API on the active server thread"));
+        Player player=Bukkit.getPlayer(operator);
+        if(player==null||!canRepair(player))return CompletableFuture.failedFuture(new SecurityException("Online repair operator required"));
+        try{return repairs.preview(player,byId(recordId),UUID.fromString(recordId).toString(),false);}
+        catch(IllegalArgumentException e){return CompletableFuture.failedFuture(e);}
+    }
+    CompletableFuture<RepairResult> applyRepair(UUID operator,String token){
+        if(!Bukkit.isPrimaryThread()||!operational||repairs==null)return CompletableFuture.failedFuture(new IllegalStateException("Call repair API on the active server thread"));
+        Player player=Bukkit.getPlayer(operator);
+        if(player==null||!canRepair(player))return CompletableFuture.failedFuture(new SecurityException("Online repair operator required"));
+        return repairs.apply(player,token,null);
+    }
+
     private AuditQuery byId(String value){
         String id=UUID.fromString(value).toString();
         return new AuditQuery(id,node,null,null,null,null,0,null,null,null,0,1,0);
@@ -396,7 +415,9 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         long since=System.currentTimeMillis()-3_600_000;
         Integer x=null,y=null,z=null;int radius=0,page=1;
         AuditQuery.Bounds bounds=null;
-        for(String arg:args){
+        String item=null,itemName=null,itemLore=null,enchant=null;
+        Integer min=null,max=null;
+        for(String arg:ItemFilter.arguments(args)){
             String[] pair=arg.split(":",2);
             if(pair.length!=2||pair[1].isBlank())throw new IllegalArgumentException("Invalid lookup filter: "+arg);
             switch(normal(pair[0])){
@@ -405,6 +426,15 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 case "a"->action=normal(pair[1]);
                 case "i"->target=pair[1];
                 case "q"->evidence=pair[1];
+                case "item"->item=pair[1];
+                case "name"->itemName=pair[1];
+                case "lore"->itemLore=pair[1];
+                case "ench"->enchant=pair[1];
+                case "qty"->{
+                    String[] range=pair[1].split("-",-1);
+                    if(range.length>2)throw new IllegalArgumentException("Use qty:8 or qty:1-64");
+                    min=Integer.parseInt(range[0]);max=range.length==1?min:Integer.parseInt(range[1]);
+                }
                 case "w"->{if(bounds!=null)throw new IllegalArgumentException("Do not combine w: and #we");world=pair[1];}
                 case "p"->page=Integer.parseInt(pair[1]);
                 case "t"->since=Math.max(0,System.currentTimeMillis()-duration(pair[1]));
@@ -427,7 +457,8 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         }
         if(page<1||page>10_001)throw new IllegalArgumentException("Invalid page");
         if(x!=null&&network)throw new IllegalArgumentException("Use w:<world> for network lookup");
-        return new AuditQuery(null,searchNode,world,actor,action,target,since,x,y,z,radius,10,(page-1)*10,evidence,bounds);
+        ItemFilter filter=item!=null||itemName!=null||itemLore!=null||enchant!=null||min!=null?new ItemFilter(item,itemName,itemLore,enchant,min,max):null;
+        return new AuditQuery(null,searchNode,world,actor,action,target,since,x,y,z,radius,10,(page-1)*10,evidence,bounds,filter);
     }
 
     static long duration(String input){
@@ -446,7 +477,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
 
     @Override public List<String> onTabComplete(CommandSender sender,Command command,String alias,String[] args){
         if(args.length==1)return List.of("help","lookup","network","inspect","detail","stats","rollback","restore","undo","plan","apply","markers","export","intents","ack-intent","retention").stream().filter(s->s.startsWith(normal(args[0]))).toList();
-        if(args.length>=2&&List.of("lookup","network","plan","export").contains(normal(args[0])))return List.of("u:","t:1h","r:10","r:#world","r:#global","r:#we","a:","i:","q:","w:","n:","p:1").stream().filter(s->s.startsWith(normal(args[args.length-1]))).toList();
+        if(args.length>=2&&List.of("lookup","network","plan","export").contains(normal(args[0])))return List.of("u:","t:1h","r:10","r:#world","r:#global","r:#we","a:","i:","q:","item:","name:","lore:","ench:","qty:1-64","w:","n:","p:1").stream().filter(s->s.startsWith(normal(args[args.length-1]))).toList();
         if(args.length==2&&args[0].equalsIgnoreCase("stats"))return List.of("db","activity");
         if(args.length==3&&List.of("rollback","restore","undo").contains(normal(args[0])))return List.of("confirm");
         return List.of();

@@ -2,12 +2,15 @@ package dev.kimihakiwi.artprotect;
 
 public record AuditQuery(String id, String node, String world, String actor, String action,
                          String target, long since, Integer x, Integer y, Integer z,
-                         int radius, int limit, int offset, String evidence, Bounds bounds) {
+                         int radius, int limit, int offset, String evidence, Bounds bounds, ItemFilter itemFilter) {
     public record Bounds(int minX,int minY,int minZ,int maxX,int maxY,int maxZ){
         public Bounds{
             if(minX>maxX||minY>maxY||minZ>maxZ)throw new IllegalArgumentException("Invalid selection bounds");
             if((long)maxX-minX>512||(long)maxY-minY>512||(long)maxZ-minZ>512)throw new IllegalArgumentException("Selection exceeds 513 blocks on an axis");
         }
+    }
+    public AuditQuery(String id,String node,String world,String actor,String action,String target,long since,Integer x,Integer y,Integer z,int radius,int limit,int offset,String evidence,Bounds bounds){
+        this(id,node,world,actor,action,target,since,x,y,z,radius,limit,offset,evidence,bounds,null);
     }
     public AuditQuery(String id,String node,String world,String actor,String action,String target,long since,Integer x,Integer y,Integer z,int radius,int limit,int offset,String evidence){
         this(id,node,world,actor,action,target,since,x,y,z,radius,limit,offset,evidence,null);

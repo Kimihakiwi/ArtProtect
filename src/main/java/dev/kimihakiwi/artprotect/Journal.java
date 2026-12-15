@@ -378,17 +378,32 @@ final class Journal implements AutoCloseable {
             sql.append(" AND x BETWEEN ? AND ? AND y BETWEEN ? AND ? AND z BETWEEN ? AND ?");
             for(int value:new int[]{q.x(),q.y(),q.z()}){params.add((long)value-q.radius());params.add((long)value+q.radius());}
         }
+        boolean filtered=q.itemFilter()!=null;
+        if(filtered){
+            sql.append(" AND action_name IN (").append(String.join(",",Collections.nCopies(ItemFilter.ACTIONS.size(),"?"))).append(")");
+            params.addAll(ItemFilter.ACTIONS);
+        }
         sql.append(" ORDER BY event_time DESC,seq DESC LIMIT ? OFFSET ?");
-        params.add(q.limit());params.add(q.offset());
+        params.add(filtered?2001:q.limit());params.add(filtered?0:q.offset());
         try(PreparedStatement s=c.prepareStatement(sql.toString())){
             for(int i=0;i<params.size();i++)s.setObject(i+1,params.get(i));
+            if(filtered&&c.getMetaData().getDatabaseProductName().equalsIgnoreCase("MySQL"))s.setFetchSize(Integer.MIN_VALUE);
             List<AuditRecord> result=new ArrayList<>();
             try(ResultSet r=s.executeQuery()){
-                long size=0;
+                long size=0,scannedSize=0;
+                int scanned=0,matched=0;
+                long deadline=System.nanoTime()+2_000_000_000L;
                 while(r.next()){
-                    AuditRecord record=read(r);size+=weight(record);
+                    AuditRecord record=read(r);
+                    if(filtered){
+                        scannedSize+=weight(record);
+                        if(++scanned>2000||scannedSize>32_000_000L||System.nanoTime()>deadline)throw new ItemFilter.ScanLimit();
+                        if(!q.itemFilter().matches(record)||matched++<q.offset())continue;
+                    }
+                    size+=weight(record);
                     if(size>8_000_000L)throw new SQLException("Lookup payload exceeds memory limit");
                     result.add(record);
+                    if(filtered&&result.size()>=q.limit())break;
                 }
             }
             return List.copyOf(result);

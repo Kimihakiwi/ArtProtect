@@ -36,6 +36,7 @@ final class Snapshots {
             if(meta.hasDisplayName())result.append("\tname=").append(text(MiniMessage.miniMessage().serialize(meta.displayName())));
             if(meta.hasLore()&&meta.lore()!=null)for(var line:meta.lore())result.append("\tlore=").append(text(MiniMessage.miniMessage().serialize(line)));
             meta.getEnchants().forEach((enchant,level)->result.append("\tenchant=").append(enchant.getKey()).append(':').append(level));
+            if(meta instanceof org.bukkit.inventory.meta.EnchantmentStorageMeta book)book.getStoredEnchants().forEach((enchant,level)->result.append("\tstored_enchant=").append(enchant.getKey()).append(':').append(level));
         }
         if(result.length()>900_000)throw new IllegalArgumentException("Item snapshot too large");
         return result.toString();
