@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>dev.kimihakiwi</groupId>
   <artifactId>artprotect</artifactId>
-  <version>0.4.0-dev</version>
+  <version>0.4.1-dev</version>
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

@@ -24,6 +24,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private String node;
     private final Set<UUID> inspectors=new HashSet<>();
     private final Map<OriginTracker.Key,String> latest=new LinkedHashMap<>(128,0.75f,true);
+    private final Map<String,String> predecessors=new LinkedHashMap<>();
     private final AtomicLong captureErrors=new AtomicLong();
     private final AtomicLong lastCaptureWarning=new AtomicLong();
     private Set<String> groups=Set.of(),worlds=Set.of(),actors=Set.of(),materials=Set.of(),entities=Set.of(),actions=Set.of(),commands=Set.of(),repairMaterials=Set.of();
@@ -177,7 +178,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     @Override public void onDisable(){
         operational=false;
         getServer().getServicesManager().unregisterAll(this);
-        inspectors.clear();latest.clear();if(repairs!=null)repairs.clear();
+        inspectors.clear();latest.clear();predecessors.clear();if(repairs!=null)repairs.clear();
         if(journal!=null)journal.close();
     }
 
@@ -188,6 +189,14 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         return operational&&repairEnabled&&!repairBlocked&&journal.unresolvedAtStartup()==0&&s.ready()&&s.rejected()==0&&s.failures()==0&&captureErrors.get()==0
             &&groups.contains("blocks")&&groups.contains("natural")&&worlds.isEmpty()&&actors.isEmpty()&&materials.isEmpty()&&actions.isEmpty();
     }
+    String latestRecord(Location l){return latest.get(OriginTracker.Key.of(l));}
+    void linkRecorded(Location l,String previous){
+        String current=latestRecord(l);
+        if(previous==null||previous.length()!=36||current==null||current.length()!=36||current.equals(previous))return;
+        predecessors.put(current,previous);
+        while(predecessors.size()>100_000)predecessors.remove(predecessors.keySet().iterator().next());
+    }
+    String predecessor(String id){return predecessors.get(id);}
     boolean currentRecord(Location l,String id){return id.equals(latest.get(OriginTracker.Key.of(l)));}
     boolean canRepair(Player p){return p.isOnline()&&(p.hasPermission("artprotect.admin")||p.hasPermission("artprotect.repair"));}
     boolean isRepairEnabled(){return repairEnabled;}

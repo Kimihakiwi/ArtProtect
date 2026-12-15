@@ -99,6 +99,7 @@ final class AuditListener implements Listener {
     public void onPlace(BlockPlaceEvent e){
         if(!e.canBuild())return;
         Block placed=e.getBlockPlaced();
+        String previous=plugin.latestRecord(placed.getLocation());
         transfers.touch(placed.getLocation());containerSessions.invalidate(placed.getLocation());
         plugin.invalidate(placed.getLocation());
         if(e instanceof BlockMultiPlaceEvent multi){
@@ -109,18 +110,21 @@ final class AuditListener implements Listener {
         }else{
             fire.remove(placed);fluid.remove(placed);
             block("blocks",actor(e.getPlayer()),e.getBlockReplacedState(),placed.getState(),"block_place");
+            plugin.linkRecorded(placed.getLocation(),previous);
         }
         if(fireType(placed.getType()))fire.put(placed,actor(e.getPlayer()));
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onBreak(BlockBreakEvent e){
         Block b=e.getBlock();
+        String previous=plugin.latestRecord(b.getLocation());
         transfers.touch(b.getLocation());containerSessions.invalidate(b.getLocation());plugin.invalidate(b.getLocation());
         fire.remove(b);fluid.remove(b);
         if(!plugin.enabled("blocks"))return;
         BlockState old=b.getState();
         plugin.log("blocks",actor(e.getPlayer()),b.getLocation(),"block_break",b.getType().name(),old.getBlockData().getAsString(),
             "minecraft:air",blockDetail(old),simple(old));
+        plugin.linkRecorded(b.getLocation(),previous);
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onBucketEmpty(PlayerBucketEmptyEvent e){
@@ -308,14 +312,14 @@ final class AuditListener implements Listener {
         if(plugin.layoutRepairEnabled()){
             for(Inventory inv:List.of(e.getSource(),e.getDestination())){Location l=inv.getLocation();if(l!=null&&l.getWorld()!=null){containerSessions.invalidate(l);plugin.invalidate(l);}}
         }
-        if(!plugin.enabled("automatic-transfer")||!plugin.enabled("containers"))return;
+        if(!plugin.enabled("automatic-transfer"))return;
         Location l=e.getSource().getLocation(),initiator=e.getInitiator().getLocation(),destination=e.getDestination().getLocation();
         if(l==null||initiator==null||destination==null||l.getWorld()==null||initiator.getWorld()==null||destination.getWorld()==null){transfers.touch(e.getSource());transfers.touch(e.getDestination());return;}
         String type=initiator.getBlock().getType().name().toLowerCase(Locale.ROOT);
         try{transfers.observe(e,Actor.natural("="+type));}catch(RuntimeException|LinkageError error){plugin.captureFailure(error);}
         plugin.log("automatic-transfer",Actor.natural("="+type),destination,"transfer_attempt",e.getItem().getType().name(),"","",
             detail(()->"from="+position(l)+"\nto="+position(destination)+"\ninitiator="+position(initiator)+"\nrequested="+Snapshots.item(e.getItem())),false);
-        watch(e.getDestination(),Actor.natural("="+type),"automatic",
+        if(plugin.enabled("containers"))watch(e.getDestination(),Actor.natural("="+type),"automatic",
             l.getWorld().getUID()+":"+l.getBlockX()+","+l.getBlockY()+","+l.getBlockZ());
     }
     private static String position(Location l){return l.getWorld().getUID()+":"+l.getBlockX()+","+l.getBlockY()+","+l.getBlockZ();}

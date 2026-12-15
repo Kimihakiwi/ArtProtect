@@ -47,10 +47,14 @@ final class RepairEngine {
             if(rows.size()>100){p.sendMessage("ArtProtect: too many records; narrow the search to at most 100.");return;}
             List<AuditRecord> records=new ArrayList<>();
             Set<OriginTracker.Key> seen=new HashSet<>();
+            Map<String,AuditRecord> selected=new HashMap<>();
+            for(AuditRecord r:rows)selected.put(r.id(),r);
             for(AuditRecord r:rows){
                 if(repairOnly&&!Set.of("repair","repair_sign","repair_layout").contains(r.action()))continue;
-                Block block=safeTarget(r);
-                if(block!=null&&seen.add(OriginTracker.Key.of(block)))records.add(r);
+                AuditRecord candidate=exactId==null&&!repairOnly?RepairChain.collapse(r,selected,plugin::predecessor):r;
+                if(candidate.before().equals(candidate.after()))continue;
+                Block block=safeTarget(candidate);
+                if(block!=null&&seen.add(OriginTracker.Key.of(block)))records.add(candidate);
             }
             if(records.isEmpty()){p.sendMessage("ArtProtect: no eligible current-session simple-block records.");return;}
             if(plans.size()>=128)plans.remove(plans.keySet().iterator().next());
@@ -76,7 +80,7 @@ final class RepairEngine {
         List<AuditRecord> intents=new ArrayList<>();
         for(AuditRecord r:plan.records()){
             Block b=safeTarget(r);
-            if(b!=null)intents.add(plugin.newRecord(AuditListener.actor(p),b.getLocation(),"repair_intent",r.target(),"","","plan="+plan.token()+"\nsource="+r.id()+"\nexpected="+r.after()+"\ndesired="+r.before(),false));
+            if(b!=null)intents.add(plugin.newRecord(AuditListener.actor(p),b.getLocation(),"repair_intent",r.target(),"","","plan="+plan.token()+"\nsource="+r.id()+"\nexpected="+r.after()+"\ndesired="+r.before()+(r.detail().startsWith("chain=")?"\n"+r.detail():""),false));
         }
         if(intents.size()!=plan.records().size()){
             busy=false;p.sendMessage("ArtProtect: world state changed; preview again.");return;
@@ -106,7 +110,7 @@ final class RepairEngine {
                 continue;
             }
             try{
-                AuditRecord outcome=plugin.newRecord(AuditListener.actor(p),b.getLocation(),signRecord(r)?"repair_sign":layoutRecord(r)?"repair_layout":"repair",r.target(),r.after(),r.before(),"plan="+plan.token()+"\nintent="+intent.id()+"\nsource="+r.id(),true);
+                AuditRecord outcome=plugin.newRecord(AuditListener.actor(p),b.getLocation(),signRecord(r)?"repair_sign":layoutRecord(r)?"repair_layout":"repair",r.target(),r.after(),r.before(),"plan="+plan.token()+"\nintent="+intent.id()+"\nsource="+r.id()+(r.detail().startsWith("chain=")?"\n"+r.detail():""),true);
                 if(signRecord(r)){
                     SignState.apply((org.bukkit.block.Sign)b.getState(),r.before());
                     if(!(b.getState() instanceof org.bukkit.block.Sign sign)||!SignState.capture(sign).equals(r.before()))throw new IllegalStateException("Sign state verification failed");
