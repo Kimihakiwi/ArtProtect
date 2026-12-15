@@ -32,7 +32,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private final AtomicLong captureErrors=new AtomicLong();
     private final AtomicLong lastCaptureWarning=new AtomicLong();
     private Set<String> groups=Set.of(),worlds=Set.of(),actors=Set.of(),materials=Set.of(),entities=Set.of(),actions=Set.of(),commands=Set.of(),repairMaterials=Set.of();
-    private boolean repairEnabled,signRepairEnabled,layoutRepairEnabled,repairBlocked;
+    private boolean repairEnabled,signRepairEnabled,layoutRepairEnabled,tileRepairEnabled,repairBlocked;
     private int retentionDays;
     private volatile boolean operational;
 
@@ -73,6 +73,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             repairMaterials=list("repair.materials");repairEnabled=flag("repair.enabled");
             signRepairEnabled=flag("repair.sign-metadata");
             layoutRepairEnabled=flag("repair.container-layout");
+            tileRepairEnabled=flag("repair.tile-settings");
             retentionDays=bounded("storage.retention-days",0,3650);
             journal=new Journal(getDataFolder().toPath().resolve("journal.db"),remote,bounded("storage.max-pending",256,65536),
                 bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger());
@@ -231,6 +232,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     boolean isRepairEnabled(){return repairEnabled;}
     boolean signRepairEnabled(){return signRepairEnabled;}
     boolean layoutRepairEnabled(){return layoutRepairEnabled;}
+    boolean tileRepairEnabled(){return tileRepairEnabled;}
     void blockRepairs(){repairBlocked=true;}
     private long retentionCutoff(){return System.currentTimeMillis()-retentionDays*86_400_000L;}
     boolean allowed(Material m){return m.isAir()||Set.of("STONE","COBBLESTONE","DIRT","GRASS_BLOCK","NETHERRACK","DEEPSLATE","ANDESITE","DIORITE","GRANITE").contains(m.name())&&repairMaterials.contains(normal(m.name()));}
@@ -266,7 +268,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         if(!operational&&!Set.of("help","stats","status").contains(sub)){sender.sendMessage("ArtProtect: journal not ready.");return true;}
         try{
             switch(sub){
-                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h] | /ap intents | /ap ack-intent <uuid> confirm | /ap retention");
+                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap markers | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h] | /ap intents | /ap ack-intent <uuid> confirm | /ap retention");
                 case "stats","status"->{
                     if(!permit(sender,"status"))return true;
                     if(journal==null){sender.sendMessage("ArtProtect: journal unavailable.");return true;}
@@ -345,6 +347,11 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     if((q.x()==null&&q.bounds()==null)||q.radius()>64||q.actor()==null||q.offset()!=0||q.since()<System.currentTimeMillis()-86_400_000L-1000L)
                         throw new IllegalArgumentException("Plan requires u:<player>, r:0..64 or #we, time <= 24h and page 1");
                     repairs.preview(p,new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),101,0,q.evidence(),q.bounds()),null,false);
+                }
+                case "markers"->{
+                    if(!permit(sender,"repair"))return true;
+                    if(!(sender instanceof Player p))throw new IllegalArgumentException("Players only.");
+                    repairs.markers(p);
                 }
                 case "apply"->{
                     if(!permit(sender,"repair"))return true;
@@ -438,7 +445,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     }
 
     @Override public List<String> onTabComplete(CommandSender sender,Command command,String alias,String[] args){
-        if(args.length==1)return List.of("help","lookup","network","inspect","detail","stats","rollback","restore","undo","plan","apply","export","intents","ack-intent","retention").stream().filter(s->s.startsWith(normal(args[0]))).toList();
+        if(args.length==1)return List.of("help","lookup","network","inspect","detail","stats","rollback","restore","undo","plan","apply","markers","export","intents","ack-intent","retention").stream().filter(s->s.startsWith(normal(args[0]))).toList();
         if(args.length>=2&&List.of("lookup","network","plan","export").contains(normal(args[0])))return List.of("u:","t:1h","r:10","r:#world","r:#global","r:#we","a:","i:","q:","w:","n:","p:1").stream().filter(s->s.startsWith(normal(args[args.length-1]))).toList();
         if(args.length==2&&args[0].equalsIgnoreCase("stats"))return List.of("db","activity");
         if(args.length==3&&List.of("rollback","restore","undo").contains(normal(args[0])))return List.of("confirm");

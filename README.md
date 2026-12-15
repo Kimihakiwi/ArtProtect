@@ -6,4 +6,4 @@ This repository contains an experimental independent implementation. It is not a
 
 Target: Paper 1.21 through 26.4. Java 21 bytecode; use the JDK required by the server (Java 25 for 26.4). Maven build: `mvn clean verify`.
 
-Version 0.5.0-dev adds conservative configuration upgrades, optional Vault balance observations and teleport-death suspicion evidence with EssentialsX/CMI hooks. Earlier logging, repair previews, conservative block/sign/container recovery and database migration remain. See [development status and limitations](docs/STATUS.md). Repair remains disabled by default; this is not a production replacement.
+Version 0.6.0-dev adds opt-in empty-crafter slot settings and same-book lectern page repair, particle-based repair preview markers and stronger repair validation. Configuration upgrades, Vault observations and teleport-death suspicion evidence remain. Earlier logging, repair previews, conservative block/sign/container recovery and database migration remain. See [development status and limitations](docs/STATUS.md). Repair remains disabled by default; this is not a production replacement.
