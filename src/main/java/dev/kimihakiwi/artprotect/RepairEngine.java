@@ -36,28 +36,38 @@ final class RepairEngine {
         if(future!=null)future.complete(new RepairResult(status,committed,changed,planned,message));
     }
 
-    private Block target(AuditRecord r)throws java.io.IOException{
-        if(!r.repairable()||!Set.of("block_place","block_break","repair","sign_state","repair_sign","container_layout","repair_layout","tile_settings","repair_tile_settings").contains(r.action())||r.worldId().isEmpty()||r.before().isEmpty()||r.after().isEmpty())return null;
+    private record Target(Location location,Object key,Block block,org.bukkit.entity.Entity entity){}
+    private static Target blockTarget(Block b){return new Target(b.getLocation(),OriginTracker.Key.of(b),b,null);}
+    private Target target(AuditRecord r)throws java.io.IOException{
+        if(!r.repairable()||!Set.of("block_place","block_break","repair","sign_state","repair_sign","container_layout","repair_layout","tile_settings","repair_tile_settings","container_regroup","repair_regroup","player_layout","repair_player_layout","frame_rotation","repair_frame_rotation").contains(r.action())||r.worldId().isEmpty()||r.before().isEmpty()||r.after().isEmpty())return null;
+        if(SubjectRepair.record(r)){
+            if(!plugin.currentSubject(SubjectRepair.subject(r.after()),r.id()))return null;
+            if(SubjectRepair.playerRecord(r)&&(!plugin.playerLayoutEnabled()||!plugin.enabled("inventory-snapshot")))return null;
+            if(SubjectRepair.frameRecord(r)&&(!plugin.frameRotationEnabled()||!plugin.enabled("entities")))return null;
+            var entity=SubjectRepair.find(r);return entity==null?null:new Target(entity.getLocation(),entity.getUniqueId(),null,entity);
+        }
         World w=Bukkit.getWorld(UUID.fromString(r.worldId()));
         if(w==null||r.y()<w.getMinHeight()||r.y()>=w.getMaxHeight()||!w.isChunkLoaded(r.x()>>4,r.z()>>4))return null;
         Block b=w.getBlockAt(r.x(),r.y(),r.z());
         if(!plugin.currentRecord(b.getLocation(),r.id()))return null;
         if(signRecord(r)){
-            return plugin.signRepairEnabled()&&b.getState() instanceof org.bukkit.block.Sign sign&&SignState.matches(sign,r.after(),r.before())?b:null;
+            return plugin.signRepairEnabled()&&b.getState() instanceof org.bukkit.block.Sign sign&&SignState.matches(sign,r.after(),r.before())?blockTarget(b):null;
         }
-        if(tileRecord(r))return plugin.tileRepairEnabled()&&TileSettings.matches(b,r.after(),r.before())?b:null;
-        if(layoutRecord(r))return plugin.layoutRepairEnabled()&&plugin.enabled("containers")&&ContainerLayout.matches(b,r.after(),r.before())?b:null;
+        if(tileRecord(r))return plugin.tileRepairEnabled()&&TileSettings.matches(b,r.after(),r.before())?blockTarget(b):null;
+        if(regroupRecord(r))return plugin.regroupRepairEnabled()&&plugin.enabled("containers")&&ContainerLayout.regroupMatches(b,r.after(),r.before())?blockTarget(b):null;
+        if(layoutRecord(r))return plugin.layoutRepairEnabled()&&plugin.enabled("containers")&&ContainerLayout.matches(b,r.after(),r.before())?blockTarget(b):null;
         if(b.getState() instanceof TileState)return null;
         BlockData expected=Bukkit.createBlockData(r.after()),desired=Bukkit.createBlockData(r.before());
         if(!plugin.allowed(expected.getMaterial())||!plugin.allowed(desired.getMaterial())||!b.getBlockData().getAsString().equals(expected.getAsString()))return null;
         if(!desired.getMaterial().isAir()&&!w.getNearbyEntities(b.getLocation().add(0.5,0.5,0.5),0.75,0.75,0.75).isEmpty())return null;
-        return b;
+        return blockTarget(b);
     }
 
+    private static boolean regroupRecord(AuditRecord r){return r.action().equals("container_regroup")||r.action().equals("repair_regroup");}
     private static boolean tileRecord(AuditRecord r){return r.action().equals("tile_settings")||r.action().equals("repair_tile_settings");}
     private static boolean layoutRecord(AuditRecord r){return r.action().equals("container_layout")||r.action().equals("repair_layout");}
     private static boolean signRecord(AuditRecord r){return r.action().equals("sign_state")||r.action().equals("repair_sign");}
-    private Block safeTarget(AuditRecord r){try{return target(r);}catch(Exception|LinkageError e){plugin.captureFailure(e);return null;}}
+    private Target safeTarget(AuditRecord r){try{return target(r);}catch(Exception|LinkageError e){plugin.captureFailure(e);return null;}}
 
     CompletableFuture<RepairPreview> preview(Player p,AuditQuery query,String exactId,boolean repairOnly){
         UUID owner=p.getUniqueId();
@@ -74,15 +84,15 @@ final class RepairEngine {
             if(error!=null){p.sendMessage("ArtProtect: repair lookup failed.");future.completeExceptionally(error);return;}
             if(rows.size()>100){p.sendMessage("ArtProtect: too many records; narrow the search to at most 100.");future.completeExceptionally(new IllegalArgumentException("Too many candidate records"));return;}
             List<AuditRecord> records=new ArrayList<>();
-            Set<OriginTracker.Key> seen=new HashSet<>();
+            Set<Object> seen=new HashSet<>();
             Map<String,AuditRecord> selected=new HashMap<>();
             for(AuditRecord r:rows)selected.put(r.id(),r);
             for(AuditRecord r:rows){
-                if(repairOnly&&!Set.of("repair","repair_sign","repair_layout","repair_tile_settings").contains(r.action()))continue;
+                if(repairOnly&&!Set.of("repair","repair_sign","repair_layout","repair_tile_settings","repair_regroup","repair_player_layout","repair_frame_rotation").contains(r.action()))continue;
                 AuditRecord candidate=exactId==null&&!repairOnly?RepairChain.collapse(r,selected,plugin::predecessor):r;
                 if(candidate.before().equals(candidate.after()))continue;
-                Block block=safeTarget(candidate);
-                if(block!=null&&seen.add(OriginTracker.Key.of(block)))records.add(candidate);
+                Target block=safeTarget(candidate);
+                if(block!=null&&seen.add(block.key()))records.add(candidate);
             }
             if(records.isEmpty()){p.sendMessage("ArtProtect: no eligible current-session records.");future.completeExceptionally(new IllegalStateException("No eligible current-session records"));return;}
             if(plans.size()>=128)plans.remove(plans.keySet().iterator().next());
@@ -90,7 +100,7 @@ final class RepairEngine {
             long expires=System.currentTimeMillis()+60_000;
             plans.put(owner,new Plan(token,exactId,expires,List.copyOf(records)));
             p.sendMessage("ArtProtect preview: eligible="+records.size()+", skipped="+(rows.size()-records.size())+"; expires in 60 seconds.");
-            records.stream().limit(10).forEach(r->p.sendMessage(r.worldName()+" "+r.x()+","+r.y()+","+r.z()+": "+(signRecord(r)?"sign metadata":layoutRecord(r)?"container slot layout":tileRecord(r)?"tile settings":r.after()+" -> "+r.before())));
+            records.stream().limit(10).forEach(r->p.sendMessage(r.worldName()+" "+r.x()+","+r.y()+","+r.z()+": "+(signRecord(r)?"sign metadata":layoutRecord(r)?"container slot layout":tileRecord(r)?"tile settings":regroupRecord(r)?"container stack regroup":SubjectRepair.playerRecord(r)?"player storage layout":SubjectRepair.frameRecord(r)?"frame rotation":r.after()+" -> "+r.before())));
             p.sendMessage("/ap apply "+token+" | /ap markers");
             if(!plugin.isRepairEnabled())p.sendMessage("Repair is disabled in config.yml; preview only.");
             future.complete(new RepairPreview(token,owner,expires,records.stream().map(AuditRecord::id).toList(),rows.size()-records.size(),plugin.readyForRepair()));
@@ -106,13 +116,13 @@ final class RepairEngine {
         markedAt.put(p.getUniqueId(),now);
         int shown=0;
         for(AuditRecord record:plan.records()){
-            Block block=safeTarget(record);
-            if(block==null||!block.getWorld().equals(p.getWorld()))continue;
-            Location location=block.getLocation().add(0.5,1.15,0.5);
+            Target block=safeTarget(record);
+            if(block==null||!block.location().getWorld().equals(p.getWorld()))continue;
+            Location location=block.location().clone().add(0.5,1.15,0.5);
             if(location.distanceSquared(p.getLocation())>4096)continue;
             p.spawnParticle(Particle.END_ROD,location,6,0.3,0.3,0.3,0);shown++;
         }
-        p.sendMessage("ArtProtect: marked "+shown+" eligible blocks within 64 blocks. No world changes.");
+        p.sendMessage("ArtProtect: marked "+shown+" eligible targets within 64 blocks. No world changes.");
     }
 
     CompletableFuture<RepairResult> apply(Player p,String token,String exactId){
@@ -128,8 +138,8 @@ final class RepairEngine {
         CompletableFuture<RepairResult> future=new CompletableFuture<>();activeApply=future;
         List<AuditRecord> intents=new ArrayList<>();
         for(AuditRecord r:plan.records()){
-            Block b=safeTarget(r);
-            if(b!=null)intents.add(plugin.newRecord(AuditListener.actor(p),b.getLocation(),"repair_intent",r.target(),"","","plan="+plan.token()+"\nsource="+r.id()+"\nexpected="+r.after()+"\ndesired="+r.before()+(r.detail().startsWith("chain=")?"\n"+r.detail():""),false));
+            Target target=safeTarget(r);
+            if(target!=null)intents.add(plugin.newRecord(AuditListener.actor(p),target.location(),"repair_intent",r.target(),"","","plan="+plan.token()+"\nsource="+r.id()+"\nexpected="+r.after()+"\ndesired="+r.before()+(r.detail().startsWith("chain=")?"\n"+r.detail():""),false));
         }
         if(intents.size()!=plan.records().size()||!plugin.readyForRepair()){
             p.sendMessage("ArtProtect: world state changed; preview again.");finish(RepairResult.Status.STOPPED,0,0,plan.records().size(),"State changed before intent");return future.copy();
@@ -152,17 +162,21 @@ final class RepairEngine {
         int count=applied,end=Math.min(start+8,plan.records().size());
         for(int i=start;i<end;i++){
             AuditRecord r=plan.records().get(i),intent=intents.get(i);
-            Block b=safeTarget(r);
+            Target target=safeTarget(r);
             if(!plugin.readyForRepair())break;
-            if(b==null){
+            if(target!=null&&SubjectRepair.record(r)&&(!target.location().getWorld().getUID().toString().equals(intent.worldId())||target.location().getBlockX()!=intent.x()||target.location().getBlockY()!=intent.y()||target.location().getBlockZ()!=intent.z()))target=null;
+            if(target==null){
                 World w=Bukkit.getWorld(UUID.fromString(r.worldId()));
                 Location where=w==null?null:new Location(w,r.x(),r.y(),r.z());
                 results.add(plugin.newRecord(AuditListener.actor(p),where,"repair_skipped",r.target(),"","","intent="+intent.id()+"\nreason=state_changed",false));
                 continue;
             }
             try{
-                AuditRecord outcome=plugin.newRecord(AuditListener.actor(p),b.getLocation(),signRecord(r)?"repair_sign":layoutRecord(r)?"repair_layout":tileRecord(r)?"repair_tile_settings":"repair",r.target(),r.after(),r.before(),"plan="+plan.token()+"\nintent="+intent.id()+"\nsource="+r.id()+(r.detail().startsWith("chain=")?"\n"+r.detail():""),true);
-                if(signRecord(r)){
+                Block b=target.block();
+                AuditRecord outcome=plugin.newRecord(AuditListener.actor(p),target.location(),signRecord(r)?"repair_sign":layoutRecord(r)?"repair_layout":tileRecord(r)?"repair_tile_settings":regroupRecord(r)?"repair_regroup":SubjectRepair.playerRecord(r)?"repair_player_layout":SubjectRepair.frameRecord(r)?"repair_frame_rotation":"repair",r.target(),r.after(),r.before(),"plan="+plan.token()+"\nintent="+intent.id()+"\nsource="+r.id()+(r.detail().startsWith("chain=")?"\n"+r.detail():""),true);
+                if(SubjectRepair.record(r))SubjectRepair.apply(target.entity(),r);
+                else if(regroupRecord(r))ContainerLayout.regroupApply(b,r.after(),r.before());
+                else if(signRecord(r)){
                     SignState.apply((org.bukkit.block.Sign)b.getState(),r.before());
                     if(!(b.getState() instanceof org.bukkit.block.Sign sign)||!SignState.capture(sign).equals(r.before()))throw new IllegalStateException("Sign state verification failed");
                 }
@@ -172,7 +186,8 @@ final class RepairEngine {
                     b.setBlockData(Bukkit.createBlockData(r.before()),false);
                     if(!b.getBlockData().getAsString().equals(r.before()))throw new IllegalStateException("Block state verification failed");
                 }
-                plugin.remember(b.getLocation(),outcome.id());
+                if(SubjectRepair.record(r))plugin.rememberSubject(target.entity().getUniqueId(),outcome.id());
+                else plugin.remember(target.location(),outcome.id());
                 results.add(outcome);count++;
             }catch(Exception|LinkageError e){plugin.captureFailure(e);plugin.blockRepairs();break;}
         }

@@ -1,0 +1,59 @@
+server-id: survival-1
+database:
+  type: sqlite
+  mysql:
+    host: localhost
+    port: 3306
+    database: artprotect
+    user: artprotect
+    password: ''
+    ssl-mode: REQUIRED
+storage:
+  max-pending: 8192
+  batch-size: 256
+  flush-ms: 250
+  mirror-ms: 2000
+  retention-days: 0
+logs:
+  blocks: true
+  natural: true
+  chat: true
+  commands: true
+  sessions: true
+  player-actions: true
+  entities: true
+  item-actions: true
+  containers: true
+  automatic-transfer: false
+  inventory-snapshot: false
+  economy: false
+  custom-content: true
+  shop: true
+  teleport-suspicion: false
+exclusions:
+  worlds: []
+  actors: []
+  materials: []
+  entities: []
+  actions: []
+  command-prefixes: [/login, /register, /l, /reg, /changepassword]
+repair:
+  enabled: false
+  sign-metadata: false
+  container-layout: false
+  # Rearrange and split/merge only identical live items with unchanged totals.
+  container-regroup: false
+  # Only own storage slots, unchanged totals and empty cursor/crafting grid.
+  player-layout: false
+  # Only rotation of an existing, unchanged, non-custom item frame.
+  frame-rotation: false
+  tile-settings: false
+  materials: [STONE, COBBLESTONE, DIRT, GRASS_BLOCK, NETHERRACK, DEEPSLATE, ANDESITE, DIORITE, GRANITE]
+economy:
+  vault-polling:
+    enabled: false
+    interval-ticks: 20
+    players-per-pass: 5
+teleport-suspicion:
+  window-seconds: 30
+  radius: 8

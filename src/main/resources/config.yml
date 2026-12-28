@@ -41,6 +41,12 @@ repair:
   enabled: false
   sign-metadata: false
   container-layout: false
+  # Rearrange and split/merge only identical live items with unchanged totals.
+  container-regroup: false
+  # Only own storage slots, unchanged totals and empty cursor/crafting grid.
+  player-layout: false
+  # Only rotation of an existing, unchanged, non-custom item frame.
+  frame-rotation: false
   tile-settings: false
   materials: [STONE, COBBLESTONE, DIRT, GRASS_BLOCK, NETHERRACK, DEEPSLATE, ANDESITE, DIORITE, GRANITE]
 economy:

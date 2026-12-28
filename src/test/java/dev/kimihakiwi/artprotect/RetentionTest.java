@@ -25,4 +25,16 @@ class RetentionTest {
             assertEquals(0,Journal.countUnresolved(c));
         }
     }
+    @Test void recognizesNewRepairOutcomes()throws Exception{
+        try(Connection c=DriverManager.getConnection("jdbc:sqlite::memory:")){
+            Journal.createLocal(c);
+            for(String action:List.of("repair_regroup","repair_player_layout","repair_frame_rotation")){
+                AuditRecord intent=record("node","repair_intent","",1000);
+                Journal.insert(c,List.of(intent),false);
+                assertEquals(1,Journal.countUnresolved(c));
+                Journal.insert(c,List.of(record("node",action,"intent="+intent.id(),3000)),false);
+                assertEquals(0,Journal.countUnresolved(c));
+            }
+        }
+    }
 }

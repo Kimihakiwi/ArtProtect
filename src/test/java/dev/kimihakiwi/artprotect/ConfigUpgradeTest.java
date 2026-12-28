@@ -13,12 +13,12 @@ class ConfigUpgradeTest {
     @Test void mergeKeepsValuesAndComments()throws Exception{
         Path config=directory.resolve("config.yml");
         String original="# 기존 설정\nlogs: # keep\n  blocks: false\n  # user comment\n  extra: [1, 2]\nunknown: value\n";
-        String template="logs:\n  blocks: true\n  natural: true\neconomy:\n  enabled: false\n";
+        String template="logs:\n  blocks: true\n  # new default comment\n  natural: true\neconomy:\n  enabled: false\n";
         Files.writeString(config,original);
         assertEquals(2,ConfigUpgrade.merge(config,defaults(template)));
         String result=Files.readString(config);
         assertTrue(result.contains("blocks: false"));assertTrue(result.contains("# user comment"));assertTrue(result.contains("extra: [1, 2]"));
-        assertTrue(result.contains("natural: true"));assertTrue(result.contains("unknown: value"));
+        assertTrue(result.contains("natural: true"));assertTrue(result.contains("# new default comment"));assertTrue(result.contains("unknown: value"));
         try(var files=Files.list(directory)){assertEquals(2,files.count());}
         assertEquals(0,ConfigUpgrade.merge(config,defaults(template)));
         assertEquals(result,Files.readString(config));

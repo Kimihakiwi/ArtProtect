@@ -286,7 +286,7 @@ final class AuditListener implements Listener {
         if(inv.getSize()>256){plugin.captureFailure(new IllegalArgumentException("Inventory exceeds capture limit"));return;}
         try{
             inventories.put(key,new PendingInventory(inv,l.clone(),Snapshots.copy(inv),a,cause,source));
-            if(plugin.layoutRepairEnabled())plugin.invalidate(l);
+            if(plugin.containerRepairEnabled())plugin.invalidate(l);
         }
         catch(RuntimeException|LinkageError e){plugin.captureFailure(e);return;}
         if(!inventoryTask){inventoryTask=true;Bukkit.getScheduler().runTask(plugin,this::finishInventories);}
@@ -323,7 +323,7 @@ final class AuditListener implements Listener {
         if(plugin.tileRepairEnabled())for(Inventory inv:List.of(e.getSource(),e.getDestination())){
             Location l=inv.getLocation();if(l!=null&&l.getWorld()!=null&&Set.of("CRAFTER","LECTERN").contains(inv.getType().name())){plugin.invalidate(l);tileSessions.invalidate(l);special.remove(OriginTracker.Key.of(l));}
         }
-        if(plugin.layoutRepairEnabled()){
+        if(plugin.containerRepairEnabled()){
             for(Inventory inv:List.of(e.getSource(),e.getDestination())){Location l=inv.getLocation();if(l!=null&&l.getWorld()!=null){containerSessions.invalidate(l);plugin.invalidate(l);}}
         }
         if(!plugin.enabled("automatic-transfer"))return;
@@ -342,7 +342,7 @@ final class AuditListener implements Listener {
         transfers.touch(e.getInventory());
         containerSessions.invalidate(e.getInventory().getLocation());
         tileSessions.invalidate(e.getInventory().getLocation());
-        Location l=e.getInventory().getLocation();if((plugin.layoutRepairEnabled()||plugin.tileRepairEnabled())&&l!=null&&l.getWorld()!=null)plugin.invalidate(l);
+        Location l=e.getInventory().getLocation();if((plugin.containerRepairEnabled()||plugin.tileRepairEnabled())&&l!=null&&l.getWorld()!=null)plugin.invalidate(l);
         if(plugin.enabled("automatic-transfer")&&plugin.enabled("containers"))
             watch(e.getInventory(),Actor.natural("=hopper"),"item_pickup",e.getItem().getUniqueId().toString());
     }

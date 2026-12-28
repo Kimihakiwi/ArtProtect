@@ -20,7 +20,7 @@ final class ContainerLayout {
         Inventory inv=c.getInventory();
         return inv.getSize()==27&&inv.getHolder() instanceof Container?inv:null;
     }
-    private static String header(Block b){
+    static String header(Block b){
         var data=b.getBlockData();
         if(data instanceof Openable o)o.setOpen(false);
         return "layout-v1:"+data.getAsString();
@@ -68,6 +68,24 @@ final class ContainerLayout {
         }
         if(available.values().stream().anyMatch(q->!q.isEmpty()))throw new IllegalStateException("Unassigned live stack");
         return next;
+    }
+    static String regroupCapture(Block b,ItemStack[] items){return StackLayout.capture("regroup-v1:"+header(b),items);}
+    static boolean regroupMatches(Block b,String expected,String desired){
+        Inventory inv=inventory(b);
+        return inv!=null&&inv.getViewers().isEmpty()&&StackLayout.compatible(expected,desired)&&regroupCapture(b,inv.getContents()).equals(expected);
+    }
+    static void regroupApply(Block b,String expected,String desired){
+        Inventory inv=inventory(b);
+        if(inv==null||!inv.getViewers().isEmpty())throw new IllegalStateException("Container unavailable");
+        ItemStack[] old=Snapshots.copy(inv);
+        ItemStack[] next=StackLayout.regroup("regroup-v1:"+header(b),old,expected,desired);
+        try{
+            inv.setContents(next);
+            if(!regroupCapture(b,inv.getContents()).equals(desired))throw new IllegalStateException("Container regroup verification failed");
+        }catch(RuntimeException e){
+            try{inv.setContents(old);}catch(RuntimeException restore){e.addSuppressed(restore);}
+            throw e;
+        }
     }
     static void apply(Block b,String expected,String desired){
         Inventory inv=inventory(b);

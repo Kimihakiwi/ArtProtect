@@ -24,6 +24,7 @@ final class ConfigUpgrade {
         for(Addition a:additions){
             YamlConfiguration fragment=new YamlConfiguration();
             copy(fragment,a.key(),a.value());
+            copyComments(fragment,a.key(),a.template(),a.key());
             String path=String.join(".",a.parent());
             copy(expected,path.isEmpty()?a.key():path+"."+a.key(),a.value());
             result=ConfigMerge.insert(result,a.parent(),a.key(),fragment.saveToString());
@@ -43,14 +44,14 @@ final class ConfigUpgrade {
         return additions.size();
     }
 
-    private record Addition(List<String> parent,String key,Object value){}
+    private record Addition(List<String> parent,String key,Object value,ConfigurationSection template){}
     private static YamlConfiguration parse(String text)throws InvalidConfigurationException{
-        YamlConfiguration yaml=new YamlConfiguration();yaml.loadFromString(text);return yaml;
+        YamlConfiguration yaml=new YamlConfiguration();yaml.options().parseComments(true);yaml.loadFromString(text);return yaml;
     }
     private static void collect(ConfigurationSection current,ConfigurationSection defaults,List<String> parent,List<Addition> out){
         for(String key:defaults.getKeys(false)){
             Object value=defaults.get(key);
-            if(!current.getKeys(false).contains(key)){out.add(new Addition(parent,key,value));continue;}
+            if(!current.getKeys(false).contains(key)){out.add(new Addition(parent,key,value,defaults));continue;}
             Object previous=current.get(key);
             if(value instanceof ConfigurationSection section){
                 if(!(previous instanceof ConfigurationSection child))throw new IllegalStateException("Expected YAML section: "+(parent.isEmpty()?key:String.join(".",parent)+"."+key));
@@ -63,6 +64,13 @@ final class ConfigUpgrade {
             ConfigurationSection child=dest.createSection(key);
             for(String name:section.getKeys(false))copy(child,name,section.get(name));
         }else dest.set(key,value);
+    }
+    private static void copyComments(ConfigurationSection dest,String destKey,ConfigurationSection source,String sourceKey){
+        dest.setComments(destKey,source.getComments(sourceKey));
+        dest.setInlineComments(destKey,source.getInlineComments(sourceKey));
+        if(source.get(sourceKey) instanceof ConfigurationSection section&&dest.get(destKey) instanceof ConfigurationSection target){
+            for(String key:section.getKeys(false))copyComments(target,key,section,key);
+        }
     }
     private static Map<String,Object> flatten(ConfigurationSection section){
         Map<String,Object> map=new LinkedHashMap<>();

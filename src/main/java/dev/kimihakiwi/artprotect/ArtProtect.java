@@ -28,11 +28,12 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private String node;
     private final Set<UUID> inspectors=new HashSet<>();
     private final Map<OriginTracker.Key,String> latest=new LinkedHashMap<>(128,0.75f,true);
+    private final Map<UUID,String> subjectLatest=new LinkedHashMap<>(128,0.75f,true);
     private final Map<String,String> predecessors=new LinkedHashMap<>();
     private final AtomicLong captureErrors=new AtomicLong();
     private final AtomicLong lastCaptureWarning=new AtomicLong();
     private Set<String> groups=Set.of(),worlds=Set.of(),actors=Set.of(),materials=Set.of(),entities=Set.of(),actions=Set.of(),commands=Set.of(),repairMaterials=Set.of();
-    private boolean repairEnabled,signRepairEnabled,layoutRepairEnabled,tileRepairEnabled,repairBlocked;
+    private boolean repairEnabled,signRepairEnabled,layoutRepairEnabled,tileRepairEnabled,regroupRepairEnabled,playerLayoutEnabled,frameRotationEnabled,repairBlocked;
     private int retentionDays;
     private volatile boolean operational;
 
@@ -74,6 +75,9 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             signRepairEnabled=flag("repair.sign-metadata");
             layoutRepairEnabled=flag("repair.container-layout");
             tileRepairEnabled=flag("repair.tile-settings");
+            regroupRepairEnabled=flag("repair.container-regroup");
+            playerLayoutEnabled=flag("repair.player-layout");
+            frameRotationEnabled=flag("repair.frame-rotation");
             retentionDays=bounded("storage.retention-days",0,3650);
             journal=new Journal(getDataFolder().toPath().resolve("journal.db"),remote,bounded("storage.max-pending",256,65536),
                 bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger());
@@ -94,6 +98,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     if(failure!=null)getLogger().warning("Local retention pass failed.");
                 }),1200L,1200L);
                 getServer().getPluginManager().registerEvents(new AuditListener(this),this);
+                if(playerLayoutEnabled||frameRotationEnabled)getServer().getPluginManager().registerEvents(new SubjectObserver(this),this);
                 getServer().getPluginManager().registerEvents(this,this);
                 api=new ArtProtectAPI(this);
                 if(enabled("teleport-suspicion")){
@@ -164,7 +169,8 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         try{
             AuditRecord r=newRecord(actor,l,action,target,before,after,detail,repairable);
             boolean accepted=journal.offer(r);
-            if(l!=null&&l.getWorld()!=null&&!before.isEmpty()&&!after.isEmpty())remember(l,accepted?r.id():"rejected");
+            if(SubjectRepair.record(r))rememberSubject(SubjectRepair.subject(after),accepted?r.id():"rejected");
+            else if(l!=null&&l.getWorld()!=null&&!before.isEmpty()&&!after.isEmpty())remember(l,accepted?r.id():"rejected");
             return accepted;
         }catch(RuntimeException e){captureFailure(e);return false;}
     }
@@ -175,6 +181,12 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             l==null?0:l.getBlockX(),l==null?0:l.getBlockY(),l==null?0:l.getBlockZ(),a.id(),a.name(),action,target,before,after,detail,repairable);
     }
 
+    void rememberSubject(UUID subject,String id){
+        subjectLatest.put(subject,id);
+        while(subjectLatest.size()>100_000)subjectLatest.remove(subjectLatest.keySet().iterator().next());
+    }
+    void invalidateSubject(UUID id){subjectLatest.remove(id);}
+    boolean currentSubject(UUID id,String record){return record.equals(subjectLatest.get(id));}
     void remember(Location l,String id){
         latest.put(OriginTracker.Key.of(l),id);
         while(latest.size()>100_000)latest.remove(latest.keySet().iterator().next());
@@ -208,7 +220,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     @Override public void onDisable(){
         operational=false;
         getServer().getServicesManager().unregisterAll(this);
-        inspectors.clear();latest.clear();predecessors.clear();if(repairs!=null)repairs.clear();
+        inspectors.clear();latest.clear();subjectLatest.clear();predecessors.clear();if(repairs!=null)repairs.clear();
         if(journal!=null)journal.close();
     }
 
@@ -232,6 +244,10 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     boolean isRepairEnabled(){return repairEnabled;}
     boolean signRepairEnabled(){return signRepairEnabled;}
     boolean layoutRepairEnabled(){return layoutRepairEnabled;}
+    boolean regroupRepairEnabled(){return regroupRepairEnabled;}
+    boolean containerRepairEnabled(){return layoutRepairEnabled||regroupRepairEnabled;}
+    boolean playerLayoutEnabled(){return playerLayoutEnabled;}
+    boolean frameRotationEnabled(){return frameRotationEnabled&&entities.isEmpty();}
     boolean tileRepairEnabled(){return tileRepairEnabled;}
     void blockRepairs(){repairBlocked=true;}
     private long retentionCutoff(){return System.currentTimeMillis()-retentionDays*86_400_000L;}
