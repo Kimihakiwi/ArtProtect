@@ -130,6 +130,14 @@ final class AuditListener implements Listener {
         plugin.linkRecorded(b.getLocation(),previous);
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
+    public void onBlockDrops(BlockDropItemEvent e){
+        if(!plugin.enabled("recovery-evidence"))return;
+        BlockState before=e.getBlockState();
+        plugin.log("recovery-evidence",actor(e.getPlayer()),e.getBlock().getLocation(),"block_drop_evidence",before.getType().name(),"","",
+            detail(()->"observed_event=true\n---block-before---\n"+blockDetail(before)+"\n---drops---\n"+
+                Snapshots.inventory(e.getItems().stream().map(Item::getItemStack).toArray(ItemStack[]::new))),false);
+    }
+    @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onBucketEmpty(PlayerBucketEmptyEvent e){
         Block b=e.getBlock();Actor a=actor(e.getPlayer());
         fluid.put(b,a);observe(b,a,"bucket_empty");
@@ -423,14 +431,22 @@ final class AuditListener implements Listener {
     public void onDeath(PlayerDeathEvent e){
         if(plugin.enabled("player-actions"))action("player-actions",e.getEntity(),"death","PLAYER",e.deathMessage()==null?"":MiniMessage.miniMessage().serialize(e.deathMessage()));
         snapshot(e.getEntity());
+        if(plugin.enabled("recovery-evidence"))action("recovery-evidence",e.getEntity(),"player_death_evidence","PLAYER",
+            detail(()->"keep_inventory="+e.getKeepInventory()+"\nkeep_level="+e.getKeepLevel()+"\ndropped_exp="+e.getDroppedExp()+
+                "\n---inventory---\n"+Snapshots.inventory(e.getEntity().getInventory().getContents())+
+                "\n---drops---\n"+Snapshots.inventory(e.getDrops().toArray(ItemStack[]::new))+
+                "\n---kept-items---\n"+Snapshots.inventory(e.getItemsToKeep().toArray(ItemStack[]::new))));
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onEntityDeath(EntityDeathEvent e){
-        if(!plugin.enabled("entities")||e.getEntity() instanceof Player)return;
+        if((!plugin.enabled("entities")&&!plugin.enabled("recovery-evidence"))||e.getEntity() instanceof Player)return;
         LivingEntity entity=e.getEntity();
         Entity cause=e.getDamageSource().getCausingEntity();
         Actor a=cause==null?Actor.natural("="+e.getDamageSource().getDamageType().getKey().getKey()):actor(cause);
-        plugin.log("entities",a,entity.getLocation(),"entity_death",entity.getType().name(),"","",detail(()->Snapshots.entity(entity)),false);
+        if(plugin.enabled("entities"))plugin.log("entities",a,entity.getLocation(),"entity_death",entity.getType().name(),"","",detail(()->Snapshots.entity(entity)),false);
+        if(plugin.enabled("recovery-evidence"))plugin.log("recovery-evidence",a,entity.getLocation(),"entity_death_evidence",entity.getType().name(),"","",
+            detail(()->"dropped_exp="+e.getDroppedExp()+"\n---entity---\n"+Snapshots.entity(entity)+"\n---drops---\n"+
+                Snapshots.inventory(e.getDrops().toArray(ItemStack[]::new))),false);
     }
     @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
     public void onSpawn(CreatureSpawnEvent e){

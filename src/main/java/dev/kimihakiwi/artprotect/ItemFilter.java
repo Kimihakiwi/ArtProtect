@@ -5,8 +5,8 @@ import java.util.regex.*;
 
 public record ItemFilter(String material,String name,String lore,String enchantment,Integer minAmount,Integer maxAmount) {
     static final class ScanLimit extends java.sql.SQLException {ScanLimit(){super("Item filter scan limit; narrow time, actor or action");}}
-    static final List<String> ACTIONS=List.of("consume","drop_item","pickup_item","craft_attempt","smith_attempt","dispense_attempt","crafter_attempt","item_mend","shoot","inventory_snapshot","container_change","transfer_attempt","transfer_observed","shop_transaction");
-    private static final Pattern ITEM=Pattern.compile("(?:[0-9]{1,4}=|requested=|item=)?([a-z0-9_.-]+:[a-z0-9_./-]+),([0-9]{1,10}),([A-Za-z0-9+/]+={0,2})(?:\\t(.*))?");
+    static final List<String> ACTIONS=List.of("consume","drop_item","pickup_item","craft_attempt","smith_attempt","dispense_attempt","crafter_attempt","item_mend","shoot","inventory_snapshot","container_change","transfer_attempt","transfer_observed","shop_transaction","block_break","block_drop_evidence","player_death_evidence","entity_death_evidence","entity_death");
+    private static final Pattern ITEM=Pattern.compile("(?:[0-9]{1,4}=|requested=|item=|main=|off=|record=)?([a-z0-9_.-]+:[a-z0-9_./-]+),([0-9]{1,10}),([A-Za-z0-9+/]+={0,2})(?:\\t(.*))?");
     public ItemFilter {
         material=key(material);enchantment=key(enchantment);
         name=search(name);lore=search(lore);

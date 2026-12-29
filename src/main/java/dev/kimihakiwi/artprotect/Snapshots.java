@@ -118,7 +118,7 @@ final class Snapshots {
 
     static String entity(Entity entity){
         StringBuilder text=new StringBuilder("uuid=").append(entity.getUniqueId())
-            .append("\nname=").append(entity.getCustomName())
+            .append("\nname=").append(text(String.valueOf(entity.getCustomName())))
             .append("\nrotation=").append(entity.getLocation().getYaw()).append(',').append(entity.getLocation().getPitch());
         if(entity instanceof LivingEntity living){
             text.append("\nhealth=").append(living.getHealth());

@@ -5,6 +5,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 
 final class Journal implements AutoCloseable {
@@ -18,7 +19,9 @@ final class Journal implements AutoCloseable {
     private final String localUrl;
     private final Path recoveryDirectory;
     private Path retryFile;
-    private volatile int recoveryFiles;
+    private final AtomicInteger recoveryFiles=new AtomicInteger();
+    private final PreSpool preSpool;
+    private final ScheduledExecutorService spooler;
     private volatile long recovered;
     private volatile long unresolvedAtStartup;
     private final Remote remote;
@@ -35,6 +38,8 @@ final class Journal implements AutoCloseable {
     private final AtomicLong failures = new AtomicLong();
     private final AtomicLong rejected = new AtomicLong();
     private final AtomicLong queuedChars = new AtomicLong();
+    private final AtomicInteger queuedRecords=new AtomicInteger();
+    private final int capacity;
     private final AtomicLong lastWarning = new AtomicLong();
     private volatile boolean ready;
     private volatile boolean closed;
@@ -46,14 +51,20 @@ final class Journal implements AutoCloseable {
     private Connection local;
 
     Journal(Path file, Remote remote, int capacity, int batchSize, int flushMs, int mirrorMs, Logger logger) {
+        this(file,remote,capacity,batchSize,flushMs,mirrorMs,logger,false);
+    }
+    Journal(Path file, Remote remote, int capacity, int batchSize, int flushMs, int mirrorMs, Logger logger,boolean preSpoolEnabled) {
         this.localUrl = "jdbc:sqlite:" + file.toAbsolutePath();
         this.recoveryDirectory=file.toAbsolutePath().resolveSibling("recovery");
         this.remote = remote;
         this.pending = new ArrayBlockingQueue<>(capacity);
+        this.capacity=capacity;
         this.batchSize = batchSize;
         this.flushMs = flushMs;
         this.mirrorMs = mirrorMs;
         this.logger = logger;
+        this.preSpool=preSpoolEnabled?new PreSpool(pending,Math.min(capacity,1024),batchSize,recoveryDirectory,recoveryFiles):null;
+        this.spooler=preSpoolEnabled?Executors.newSingleThreadScheduledExecutor(r->new Thread(r,"ArtProtect-spool")):null;
     }
 
     CompletableFuture<Void> start() {
@@ -66,6 +77,7 @@ final class Journal implements AutoCloseable {
                 recover();
                 unresolvedAtStartup=countUnresolved(local);
                 ready = true;
+                if(spooler!=null)spooler.scheduleWithFixedDelay(this::stageSafely,0,Math.min(flushMs,50),TimeUnit.MILLISECONDS);
                 writer.scheduleWithFixedDelay(this::flushSafely, flushMs, flushMs, TimeUnit.MILLISECONDS);
                 if (remote != null) replicator.scheduleWithFixedDelay(this::mirrorSafely, 0, mirrorMs, TimeUnit.MILLISECONDS);
                 done.complete(null);
@@ -128,14 +140,14 @@ final class Journal implements AutoCloseable {
 
     synchronized boolean offer(AuditRecord record) {
         long weight=weight(record);
-        if (!ready || closed || queuedChars.get()+weight>32_000_000L) {
+        if (!ready || closed || queuedChars.get()+weight>32_000_000L||(preSpool!=null&&queuedRecords.get()>=capacity)) {
             rejected.incrementAndGet();
             warn("Audit queue rejected a record; inspect status immediately.");
             return false;
         }
-        queuedChars.addAndGet(weight);
+        queuedChars.addAndGet(weight);queuedRecords.incrementAndGet();
         if (!pending.offer(record)) {
-            queuedChars.addAndGet(-weight);
+            queuedChars.addAndGet(-weight);queuedRecords.decrementAndGet();
             rejected.incrementAndGet();
             warn("Audit queue rejected a record; inspect status immediately.");
             return false;
@@ -174,23 +186,41 @@ final class Journal implements AutoCloseable {
 
     private void recover() throws Exception {
         List<Path> files=RecoveryBatch.files(recoveryDirectory);
-        recoveryFiles=files.size();
+        recoveryFiles.set(files.size());
         for(Path file:files){
             List<AuditRecord> records=RecoveryBatch.load(file);
             insert(local,records,false);
             RecoveryBatch.remove(file);
-            recoveryFiles--;recovered+=records.size();
+            recoveryFiles.decrementAndGet();recovered+=records.size();
         }
     }
 
+    private void stageSafely(){
+        if(closed||!ready)return;
+        try{
+            long deadline=System.nanoTime()+25_000_000L;
+            for(int i=0;i<8&&preSpool.stage();i++)if(System.nanoTime()>=deadline)break;
+        }catch(Exception e){fail("Pre-spool",e);}
+    }
+    private boolean spoolStopped(){return spooler==null||spooler.isTerminated();}
     private void flush() throws Exception {
-        if (retry.isEmpty()) pending.drainTo(retry, batchSize);
+        if(retry.isEmpty()){
+            if(preSpool==null)pending.drainTo(retry,batchSize);
+            else{
+                PreSpool.Batch batch=preSpool.poll();
+                if(batch!=null){retry.addAll(batch.records());retryFile=batch.file();}
+                else if(closed&&spoolStopped()){
+                    preSpool.takeStaging(retry);
+                    if(retry.isEmpty())pending.drainTo(retry,batchSize);
+                }
+            }
+        }
         retrySize = retry.size();
         if (retry.isEmpty()) return;
-        if(retryFile==null){retryFile=RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles++;}
+        if(retryFile==null){retryFile=RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles.incrementAndGet();}
         insert(local,retry,false);
-        RecoveryBatch.remove(retryFile);retryFile=null;recoveryFiles--;
-        queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());
+        RecoveryBatch.remove(retryFile);retryFile=null;recoveryFiles.decrementAndGet();
+        queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());queuedRecords.addAndGet(-retry.size());
         retry.clear();
         retrySize = 0;
         lastLocalSave = System.currentTimeMillis();
@@ -203,7 +233,7 @@ final class Journal implements AutoCloseable {
             long deadline=System.nanoTime()+25_000_000L;
             for(int i=0;i<8;i++){
                 flush();
-                if(pending.isEmpty()||System.nanoTime()>=deadline)break;
+                if((preSpool==null?pending.isEmpty():!preSpool.hasSaved())||System.nanoTime()>=deadline)break;
             }
         } catch (Exception e) {
             fail("Local save",e);
@@ -249,9 +279,9 @@ final class Journal implements AutoCloseable {
             writer.execute(()->{
                 try{
                     if(local==null||local.isClosed())throw new SQLException("Local journal unavailable");
-                    Path saved=RecoveryBatch.save(recoveryDirectory,copy);recoveryFiles++;
+                    Path saved=RecoveryBatch.save(recoveryDirectory,copy);recoveryFiles.incrementAndGet();
                     insert(local,copy,false);
-                    RecoveryBatch.remove(saved);recoveryFiles--;
+                    RecoveryBatch.remove(saved);recoveryFiles.decrementAndGet();
                     lastLocalSave=System.currentTimeMillis();
                     result.complete(null);
                 }catch(Exception e){fail("Durable write",e);result.completeExceptionally(e);}
@@ -410,7 +440,8 @@ final class Journal implements AutoCloseable {
         }
     }
 
-    int recoveryFiles(){return recoveryFiles;}
+    int recoveryFiles(){return recoveryFiles.get();}
+    int preSpoolWaiting(){return preSpool==null?0:preSpool.waiting();}
     long recovered(){return recovered;}
     long unresolvedAtStartup(){return unresolvedAtStartup;}
 
@@ -438,8 +469,8 @@ final class Journal implements AutoCloseable {
                     s.setString(1,intent);s.setString(2,marker.node());
                     try(ResultSet rows=s.executeQuery()){if(!rows.next()||rows.getLong(1)!=1)throw new SQLException("Intent is not unresolved on this node");}
                 }
-                Path saved=RecoveryBatch.save(recoveryDirectory,List.of(marker));recoveryFiles++;
-                insert(local,List.of(marker),false);RecoveryBatch.remove(saved);recoveryFiles--;
+                Path saved=RecoveryBatch.save(recoveryDirectory,List.of(marker));recoveryFiles.incrementAndGet();
+                insert(local,List.of(marker),false);RecoveryBatch.remove(saved);recoveryFiles.decrementAndGet();
                 unresolvedAtStartup=countUnresolved(local);result.complete(unresolvedAtStartup);
             }catch(Exception e){result.completeExceptionally(e);}finally{requests.release();}
         });}catch(RejectedExecutionException e){requests.release();result.completeExceptionally(e);}
@@ -467,17 +498,19 @@ final class Journal implements AutoCloseable {
 
     private void preserveOnShutdown()throws Exception{
         if(!retry.isEmpty()){
-            if(retryFile==null){retryFile=RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles++;}
-            queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());retry.clear();retrySize=0;
+            if(retryFile==null){retryFile=RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles.incrementAndGet();}
+            queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());queuedRecords.addAndGet(-retry.size());retry.clear();retrySize=0;
         }
-        while(!pending.isEmpty()){
-            pending.drainTo(retry,batchSize);retrySize=retry.size();
-            RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles++;
-            queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());retry.clear();retrySize=0;
+        if(preSpool!=null&&!spoolStopped())return;
+        if(preSpool!=null)preSpool.takeStaging(retry);
+        while(!pending.isEmpty()||!retry.isEmpty()){
+            if(retry.isEmpty())pending.drainTo(retry,batchSize);retrySize=retry.size();
+            RecoveryBatch.save(recoveryDirectory,retry);recoveryFiles.incrementAndGet();
+            queuedChars.addAndGet(-retry.stream().mapToLong(Journal::weight).sum());queuedRecords.addAndGet(-retry.size());retry.clear();retrySize=0;
         }
     }
 
-    Status status(){return new Status(ready&&!closed,mirrorHealthy,pending.size()+retrySize,remote==null?0:mirrorPending,lastLocalSave,lastMirrorSave,failures.get(),rejected.get());}
+    Status status(){return new Status(ready&&!closed,mirrorHealthy,pending.size()+retrySize+preSpoolWaiting(),remote==null?0:mirrorPending,lastLocalSave,lastMirrorSave,failures.get(),rejected.get());}
 
     private void fail(String operation,Exception e){
         failures.incrementAndGet();
@@ -493,11 +526,16 @@ final class Journal implements AutoCloseable {
     @Override public void close(){
         synchronized(this){closed=true;ready=false;}
         replicator.shutdownNow();
+        if(spooler!=null){
+            spooler.shutdown();
+            try{if(!spooler.awaitTermination(3,TimeUnit.SECONDS)){logger.warning("Pre-spool worker still active at shutdown; durable files retained.");spooler.shutdownNow();}}
+            catch(InterruptedException e){Thread.currentThread().interrupt();spooler.shutdownNow();}
+        }
         try{
             Future<?> finish=writer.submit(()->{
                 try{
                     if(local==null||local.isClosed()){local=openLocal();createLocal(local);}
-                    while(!pending.isEmpty()||!retry.isEmpty())flush();
+                    while(!retry.isEmpty()||(preSpool!=null&&preSpool.hasSaved())||(spoolStopped()&&(!pending.isEmpty()||(preSpool!=null&&preSpool.staged()>0))))flush();
                 }catch(Exception e){fail("Shutdown flush",e);try{preserveOnShutdown();}catch(Exception spool){fail("Shutdown recovery file",spool);}}
                 finally{if(local!=null)try{local.close();}catch(SQLException e){fail("Shutdown close",e);}}
             });
@@ -505,7 +543,7 @@ final class Journal implements AutoCloseable {
         }catch(InterruptedException e){Thread.currentThread().interrupt();}
         catch(Exception e){fail("Shutdown",e);}
         finally{writer.shutdownNow();}
-        if(recoveryFiles>0)logger.warning("Recovery batches retained: "+recoveryFiles);
-        if(!pending.isEmpty()||retrySize!=0)logger.severe("Unflushed ArtProtect audit records remain in memory.");
+        if(recoveryFiles.get()>0)logger.warning("Recovery batches retained: "+recoveryFiles.get());
+        if(!pending.isEmpty()||retrySize!=0||(preSpool!=null&&preSpool.staged()>0))logger.severe("Unflushed ArtProtect audit records remain in memory.");
     }
 }

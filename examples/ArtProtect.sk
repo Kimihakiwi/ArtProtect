@@ -12,3 +12,25 @@ command /aprepairpreview <text>:
             make player execute command "/artprotect rollback %arg-1%"
         else:
             send "&c유효한 기록 UUID를 입력하세요." to player
+
+# ArtProtect 1.0.0-dev + Skript 2.16.2 native syntax. Restart before reload.
+# 서버 준비 완료 이후 실행. 기록 전용이며 자동 복구/확정 없음.
+command /apserverid:
+    permission: artprotect.status
+    executable by: players
+    trigger:
+        set {_id} to artprotect server id
+        if {_id} is set:
+            send "&aArtProtect 서버: %{_id}%" to player
+
+command /apauditnote <text>:
+    permission: artprotect.admin
+    executable by: players
+    trigger:
+        artprotect record note arg-1 for player
+
+command /apnativepreview <text>:
+    permission: artprotect.repair
+    executable by: players
+    trigger:
+        artprotect preview repair arg-1 for player

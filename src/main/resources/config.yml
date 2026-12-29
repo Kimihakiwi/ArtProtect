@@ -1,4 +1,6 @@
 server-id: survival-1
+# Server-wide user messages: en or ko. / 서버 메시지 언어.
+language: en
 database:
   type: sqlite
   mysql:
@@ -14,6 +16,8 @@ storage:
   flush-ms: 250
   mirror-ms: 2000
   retention-days: 0
+  # Optional independent async disk staging before SQLite; extra disk activity. / 별도 비동기 디스크 선저장.
+  pre-spool: false
 logs:
   blocks: true
   natural: true
@@ -32,6 +36,8 @@ logs:
   teleport-suspicion: false
   # Observe edit session creation; not proof of a committed edit. / 편집 세션 관측.
   worldedit: false
+  # Observed drop lists for recovery review only. / 복구 검토용 드롭 증거.
+  recovery-evidence: false
 exclusions:
   worlds: []
   actors: []

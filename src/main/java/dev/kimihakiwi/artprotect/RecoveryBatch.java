@@ -15,10 +15,14 @@ final class RecoveryBatch {
     private RecoveryBatch(){}
 
     static Path save(Path directory,List<AuditRecord> records)throws IOException{
+        return save(directory,records,"");
+    }
+    static Path save(Path directory,List<AuditRecord> records,String namespace)throws IOException{
+        if(!namespace.matches("[a-z0-9-]{0,50}"))throw new IOException("Invalid recovery namespace");
         if(records.isEmpty()||records.size()>2048)throw new IOException("Invalid batch size");
         Files.createDirectories(directory);
         String ids=String.join(",",records.stream().map(AuditRecord::id).toList());
-        String id=String.format(Locale.ROOT,"%019d-%s",records.getFirst().time(),UUID.nameUUIDFromBytes(ids.getBytes(StandardCharsets.UTF_8)));
+        String id=String.format(Locale.ROOT,"%019d-%s",records.getFirst().time(),UUID.nameUUIDFromBytes(ids.getBytes(StandardCharsets.UTF_8)))+namespace;
         Path temp=directory.resolve(id+"-"+UUID.randomUUID()+".tmp"),file=directory.resolve(id+".apq");
         if(Files.exists(file)){
             if(!load(file).equals(records))throw new IOException("Conflicting recovery batch");

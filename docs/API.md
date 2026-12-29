@@ -1,4 +1,4 @@
-# ArtProtect API — 0.9.0-dev
+# ArtProtect API — 1.0.0-dev
 
 Use the ArtProtect artifact as a provided dependency and declare the dependency in your plugin metadata. Obtain the registered service after ArtProtect finishes journal initialization. `lookup`, `lookupNetwork`, `record` and `recordDurable` remain available. All repair APIs are restricted to the existing experimental repair engine.
 
@@ -15,6 +15,16 @@ Call `previewRepair(operatorUuid, recordId)` on the Paper main thread. It return
 
 ## Skript command wrapper
 
-Copy `examples/ArtProtect.sk` to `plugins/Skript/scripts/` and run `/sk reload ArtProtect`. `/apdiamondcheck` looks for diamond stacks recorded during the past hour. `/aprepairpreview <record UUID>` requests the normal rollback preview, never confirms it. Use the normal `/ap apply <token>` command only after verifying the preview. The example is based on the supplied Skript 2.16.2 syntax; in-server parser/reload verification remains necessary. No skript-reflect dependency or native addon syntax is assumed.
+Copy `examples/ArtProtect.sk` to `plugins/Skript/scripts/` and run `/sk reload ArtProtect`. `/apdiamondcheck` looks for diamond stacks recorded during the past hour. `/aprepairpreview <record UUID>` requests the normal rollback preview, never confirms it. Use the normal `/ap apply <token>` command only after verifying the preview. The example is based on the supplied Skript 2.16.2 syntax; in-server parser/reload verification remains necessary. No skript-reflect dependency is required. Native optional syntax is now also available on the inspected Skript 2.16.2 API.
 
 WorldEdit/FAWE session, WorldEdit block and CraftEngine evidence is lookup-only. Editor session records have no spatial location; query with global scope and inspect the world/session ID in the detail. A detected edit session or failed editor hook setup with repair enabled blocks the repair API as well as commands until restart.
+
+## Native Skript syntax
+
+```skript
+set {_server} to artprotect server id
+artprotect record note "custom quest reward observed" for player
+artprotect preview repair {_uuid} for player
+```
+
+The note is a non-repairable external audit record, not a durable acknowledgement or item transaction. The preview dispatches the existing command as the online player, preserves permissions and never applies a repair. Use synchronous trusted scripts; invalid notes/IDs or unavailable services do not execute. Native registration and compile signatures were checked, not in-server parsing.

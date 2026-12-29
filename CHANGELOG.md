@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0-dev
+- Added opt-in asynchronous recovery pre-spooling with bounded queues, retry and existing recovery-file format.
+- Added optional block-drop and death inventory/drop evidence and extended structured item filters. No automatic missing-item grants.
+- Added English and Korean player-facing message resources, additive message updates and safe placeholder fallback.
+- Added optional native Skript 2.16.2 server ID expression, audit-note and repair-preview effects. Existing commands and API remain.
+- Java 21 source compilation and 141 standalone Java checks passed against supplied Paper 1.21 and Skript 2.16.2 APIs. Maven, JDBC integration, actual server and production compatibility remain unverified.
+
 ## 0.9.0-dev
 - Added optional WorldEdit/FAWE session evidence and bounded, experimental synchronous WorldEdit block observations. No FAWE extent interception or editor repair.
 - Added CraftEngine custom block/furniture place and break event evidence with provider IDs.

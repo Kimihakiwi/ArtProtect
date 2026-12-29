@@ -49,7 +49,7 @@ final class TeleportWatch implements Listener {
         boolean accepted=plugin.log("teleport-suspicion",AuditListener.actor(killer),victim.getLocation(),"teleport_death_suspect","PLAYER","","",
             "victim="+victim.getUniqueId()+"\nvictim_name="+victim.getName()+"\ncause="+visit.cause()+"\nelapsed_ms="+elapsed+"\nessentials_accepted_peer="+killer.getUniqueId().equals(visit.acceptedPeer())+"\nheuristic_only=true",false);
         if(accepted)for(Player admin:org.bukkit.Bukkit.getOnlinePlayers())if(admin.hasPermission("artprotect.alert"))
-            admin.sendMessage("[ArtProtect] Teleport-related death suspicion: "+victim.getName()+" / "+killer.getName()+" (review required)");
+            plugin.tell(admin,"teleport-alert",victim.getName(),killer.getName());
     }
     @EventHandler public void quit(PlayerQuitEvent e){visits.remove(e.getPlayer().getUniqueId());accepted.remove(e.getPlayer().getUniqueId());accepted.values().removeIf(a->a.peer().equals(e.getPlayer().getUniqueId()));}
 }

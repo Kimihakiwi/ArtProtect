@@ -81,8 +81,8 @@ final class RepairEngine {
             if(!previewRequests.remove(owner,request))return;
             previewFutures.remove(owner,future);
             if(!plugin.canRepair(p)){future.completeExceptionally(new SecurityException("Repair permission or player session unavailable"));return;}
-            if(error!=null){p.sendMessage("ArtProtect: repair lookup failed.");future.completeExceptionally(error);return;}
-            if(rows.size()>100){p.sendMessage("ArtProtect: too many records; narrow the search to at most 100.");future.completeExceptionally(new IllegalArgumentException("Too many candidate records"));return;}
+            if(error!=null){plugin.tell(p,"repair-lookup-failed");future.completeExceptionally(error);return;}
+            if(rows.size()>100){plugin.tell(p,"repair-too-many");future.completeExceptionally(new IllegalArgumentException("Too many candidate records"));return;}
             List<AuditRecord> records=new ArrayList<>();
             Set<Object> seen=new HashSet<>();
             Map<String,AuditRecord> selected=new HashMap<>();
@@ -94,15 +94,15 @@ final class RepairEngine {
                 Target block=safeTarget(candidate);
                 if(block!=null&&seen.add(block.key()))records.add(candidate);
             }
-            if(records.isEmpty()){p.sendMessage("ArtProtect: no eligible current-session records.");future.completeExceptionally(new IllegalStateException("No eligible current-session records"));return;}
+            if(records.isEmpty()){plugin.tell(p,"repair-no-eligible");future.completeExceptionally(new IllegalStateException("No eligible current-session records"));return;}
             if(plans.size()>=128)plans.remove(plans.keySet().iterator().next());
             String token=UUID.randomUUID().toString();
             long expires=System.currentTimeMillis()+60_000;
             plans.put(owner,new Plan(token,exactId,expires,List.copyOf(records)));
-            p.sendMessage("ArtProtect preview: eligible="+records.size()+", skipped="+(rows.size()-records.size())+"; expires in 60 seconds.");
-            records.stream().limit(10).forEach(r->p.sendMessage(r.worldName()+" "+r.x()+","+r.y()+","+r.z()+": "+(signRecord(r)?"sign metadata":layoutRecord(r)?"container slot layout":tileRecord(r)?"tile settings":regroupRecord(r)?"container stack regroup":SubjectRepair.playerRecord(r)?"player storage layout":SubjectRepair.frameRecord(r)?"frame rotation":r.after()+" -> "+r.before())));
-            p.sendMessage("/ap apply "+token+" | /ap markers");
-            if(!plugin.isRepairEnabled())p.sendMessage("Repair is disabled in config.yml; preview only.");
+            plugin.tell(p,"repair-preview",records.size(),rows.size()-records.size());
+            records.stream().limit(10).forEach(r->p.sendMessage(r.worldName()+" "+r.x()+","+r.y()+","+r.z()+": "+(signRecord(r)?plugin.message("label-sign"):layoutRecord(r)?plugin.message("label-layout"):tileRecord(r)?plugin.message("label-tile"):regroupRecord(r)?plugin.message("label-regroup"):SubjectRepair.playerRecord(r)?plugin.message("label-player"):SubjectRepair.frameRecord(r)?plugin.message("label-frame"):r.after()+" -> "+r.before())));
+            plugin.tell(p,"repair-token-help",token);
+            if(!plugin.isRepairEnabled())plugin.tell(p,"repair-disabled");
             future.complete(new RepairPreview(token,owner,expires,records.stream().map(AuditRecord::id).toList(),rows.size()-records.size(),plugin.readyForRepair()));
         }));
         return future.copy();
@@ -110,7 +110,7 @@ final class RepairEngine {
 
     void markers(Player p){
         Plan plan=plans.get(p.getUniqueId());
-        if(plan==null||plan.expires()<System.currentTimeMillis()||!plugin.canRepair(p)){p.sendMessage("ArtProtect: no active preview.");return;}
+        if(plan==null||plan.expires()<System.currentTimeMillis()||!plugin.canRepair(p)){plugin.tell(p,"repair-no-preview");return;}
         long now=System.currentTimeMillis();
         if(now-markedAt.getOrDefault(p.getUniqueId(),0L)<1000)return;
         markedAt.put(p.getUniqueId(),now);
@@ -122,16 +122,16 @@ final class RepairEngine {
             if(location.distanceSquared(p.getLocation())>4096)continue;
             p.spawnParticle(Particle.END_ROD,location,6,0.3,0.3,0.3,0);shown++;
         }
-        p.sendMessage("ArtProtect: marked "+shown+" eligible targets within 64 blocks. No world changes.");
+        plugin.tell(p,"repair-marked",shown);
     }
 
     CompletableFuture<RepairResult> apply(Player p,String token,String exactId){
         Plan plan=plans.get(p.getUniqueId());
         if(plan==null||plan.expires()<System.currentTimeMillis()||!(token!=null?token.equals(plan.token()):Objects.equals(exactId,plan.exactId()))){
-            p.sendMessage("ArtProtect: preview missing, expired or token mismatch.");return CompletableFuture.failedFuture(new IllegalArgumentException("Preview missing, expired or token mismatch"));
+            plugin.tell(p,"repair-token");return CompletableFuture.failedFuture(new IllegalArgumentException("Preview missing, expired or token mismatch"));
         }
         if(busy||!plugin.canRepair(p)||!plugin.readyForRepair()){
-            p.sendMessage("ArtProtect: repair unavailable; check config, queue and capture health.");return CompletableFuture.failedFuture(new IllegalStateException("Repair unavailable"));
+            plugin.tell(p,"repair-unavailable");return CompletableFuture.failedFuture(new IllegalStateException("Repair unavailable"));
         }
         busy=true;
         forget(p.getUniqueId());
@@ -142,12 +142,12 @@ final class RepairEngine {
             if(target!=null)intents.add(plugin.newRecord(AuditListener.actor(p),target.location(),"repair_intent",r.target(),"","","plan="+plan.token()+"\nsource="+r.id()+"\nexpected="+r.after()+"\ndesired="+r.before()+(r.detail().startsWith("chain=")?"\n"+r.detail():""),false));
         }
         if(intents.size()!=plan.records().size()||!plugin.readyForRepair()){
-            p.sendMessage("ArtProtect: world state changed; preview again.");finish(RepairResult.Status.STOPPED,0,0,plan.records().size(),"State changed before intent");return future.copy();
+            plugin.tell(p,"repair-state-changed");finish(RepairResult.Status.STOPPED,0,0,plan.records().size(),"State changed before intent");return future.copy();
         }
         journal.persist(intents).whenComplete((ignored,error)->plugin.sync(()->{
-            if(error!=null){plugin.blockRepairs();p.sendMessage("ArtProtect: intent persistence failed; no changes applied.");finish(RepairResult.Status.STOPPED,0,0,plan.records().size(),"Intent persistence failed; inspect journal");return;}
+            if(error!=null){plugin.blockRepairs();plugin.tell(p,"repair-intent-failed");finish(RepairResult.Status.STOPPED,0,0,plan.records().size(),"Intent persistence failed; inspect journal");return;}
             if(!plugin.canRepair(p)||!plugin.readyForRepair()){
-                plugin.blockRepairs();p.sendMessage("ArtProtect: repair cancelled after intent; no changes applied.");finish(RepairResult.Status.STOPPED,0,0,plan.records().size(),"Cancelled after intent");return;
+                plugin.blockRepairs();plugin.tell(p,"repair-cancelled");finish(RepairResult.Status.STOPPED,0,0,plan.records().size(),"Cancelled after intent");return;
             }
             applyChunk(p,plan,intents,0,0);
         }));
@@ -156,7 +156,7 @@ final class RepairEngine {
 
     private void applyChunk(Player p,Plan plan,List<AuditRecord> intents,int start,int applied){
         if(!plugin.canRepair(p)||!plugin.readyForRepair()){
-            plugin.blockRepairs();p.sendMessage("ArtProtect: repair stopped; "+applied+" changes persisted. Remaining intents were not applied.");finish(RepairResult.Status.STOPPED,applied,applied,plan.records().size(),"Repair stopped; review remaining intents");return;
+            plugin.blockRepairs();plugin.tell(p,"repair-stopped",applied);finish(RepairResult.Status.STOPPED,applied,applied,plan.records().size(),"Repair stopped; review remaining intents");return;
         }
         List<AuditRecord> results=new ArrayList<>();
         int count=applied,end=Math.min(start+8,plan.records().size());
@@ -193,7 +193,7 @@ final class RepairEngine {
         }
         int total=count;
         if(results.isEmpty()){
-            if(end==plan.records().size()||!plugin.readyForRepair()){plugin.blockRepairs();p.sendMessage("ArtProtect: repair ended; applied="+total+". Unapplied intents remain as evidence.");finish(RepairResult.Status.UNCERTAIN,applied,total,plan.records().size(),"Review incomplete intents; live state may be uncertain");}
+            if(end==plan.records().size()||!plugin.readyForRepair()){plugin.blockRepairs();plugin.tell(p,"repair-uncertain",total);finish(RepairResult.Status.UNCERTAIN,applied,total,plan.records().size(),"Review incomplete intents; live state may be uncertain");}
             else Bukkit.getScheduler().runTask(plugin,()->applyChunk(p,plan,intents,end,total));
             return;
         }
@@ -202,10 +202,10 @@ final class RepairEngine {
                 plugin.blockRepairs();plugin.captureFailure(error);
                 int queued=0;
                 for(AuditRecord r:results)if(journal.offer(r))queued++;
-                p.sendMessage("ArtProtect: result persistence failed; retry queued="+queued+"/"+results.size()+". Inspect durable intents before any further repairs.");finish(RepairResult.Status.UNCERTAIN,applied,total,plan.records().size(),"Result persistence failed; world changes may already exist");return;
+                plugin.tell(p,"repair-result-failed",queued,results.size());finish(RepairResult.Status.UNCERTAIN,applied,total,plan.records().size(),"Result persistence failed; world changes may already exist");return;
             }
-            if(!plugin.readyForRepair()){plugin.blockRepairs();p.sendMessage("ArtProtect: repair stopped after "+total+" changes; inspect remaining intents.");finish(RepairResult.Status.UNCERTAIN,total,total,plan.records().size(),"Review incomplete intents; live state may be uncertain");}
-            else if(end==plan.records().size()){p.sendMessage("ArtProtect: repair ended; applied="+total+", skipped="+(plan.records().size()-total)+". Use lookup to find repair result IDs.");finish(RepairResult.Status.COMPLETED,total,total,plan.records().size(),"Repair results committed locally");}
+            if(!plugin.readyForRepair()){plugin.blockRepairs();plugin.tell(p,"repair-stopped-after",total);finish(RepairResult.Status.UNCERTAIN,total,total,plan.records().size(),"Review incomplete intents; live state may be uncertain");}
+            else if(end==plan.records().size()){plugin.tell(p,"repair-done",total,plan.records().size()-total);finish(RepairResult.Status.COMPLETED,total,total,plan.records().size(),"Repair results committed locally");}
             else Bukkit.getScheduler().runTask(plugin,()->applyChunk(p,plan,intents,end,total));
         }));
     }

@@ -19,6 +19,8 @@ import static dev.kimihakiwi.artprotect.OriginTracker.Actor;
 
 public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor {
     private Journal journal;
+    private AutoCloseable skriptRegistration;
+    private Messages messages;
     private ArtProtectAPI api;
     private RepairEngine repairs;
     private VaultMonitor vault;
@@ -49,6 +51,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             }catch(IllegalArgumentException e){getLogger().warning("Configuration merge skipped; original retained. Add missing defaults manually if needed.");}
             catch(java.io.IOException e){throw new IllegalStateException("Cannot safely read or update config.yml",e);}
             catch(org.bukkit.configuration.InvalidConfigurationException e){throw new IllegalArgumentException("Invalid config.yml YAML",e);}
+            messages=new Messages(this,getConfig().getString("language","en"));
             vaultPolling=flag("economy.vault-polling.enabled");
             vaultTicks=bounded("economy.vault-polling.interval-ticks",20,1200);
             vaultBatch=bounded("economy.vault-polling.players-per-pass",1,20);
@@ -67,7 +70,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 remote=new Journal.Remote("jdbc:mysql://"+host+":"+bounded("database.mysql.port",1,65535)+"/"+database+"?sslMode="+ssl,user,password);
             }
             Set<String> g=new HashSet<>();
-            for(String key:List.of("blocks","natural","chat","commands","sessions","player-actions","entities","item-actions","containers","automatic-transfer","inventory-snapshot","economy","custom-content","shop","teleport-suspicion","worldedit")){
+            for(String key:List.of("blocks","natural","chat","commands","sessions","player-actions","entities","item-actions","containers","automatic-transfer","inventory-snapshot","economy","custom-content","shop","teleport-suspicion","worldedit","recovery-evidence")){
                 if(flag("logs."+key))g.add(key);
             }
             groups=Set.copyOf(g);
@@ -84,13 +87,17 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             editBlockObservation=flag("worldedit.block-observation");
             retentionDays=bounded("storage.retention-days",0,3650);
             journal=new Journal(getDataFolder().toPath().resolve("journal.db"),remote,bounded("storage.max-pending",256,65536),
-                bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger());
+                bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger(),flag("storage.pre-spool"));
         }catch(RuntimeException e){
             getLogger().severe("Configuration error: "+e.getMessage());
             getServer().getPluginManager().disablePlugin(this);return;
         }
         PluginCommand command=Objects.requireNonNull(getCommand("artprotect"));
         command.setExecutor(this);command.setTabCompleter(this);
+        if(getServer().getPluginManager().isPluginEnabled("Skript")){
+            try{skriptRegistration=dev.kimihakiwi.artprotect.integration.skript.SkriptIntegration.register(this);}
+            catch(RuntimeException|LinkageError e){getLogger().warning("Skript integration unavailable: "+e.getClass().getSimpleName());}
+        }
         journal.start().whenComplete((ignored,error)->{
             if(!isEnabled())return;
             Bukkit.getScheduler().runTask(this,()->{
@@ -170,7 +177,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
         if(l!=null&&l.getWorld()!=null&&(worlds.contains(normal(l.getWorld().getName()))||worlds.contains(l.getWorld().getUID().toString())))return false;
         if(actors.contains(normal(actor.id()))||actors.contains(normal(actor.name()))||actions.contains(normal(action)))return false;
         if(materials.contains(material(target))||(!before.isEmpty()&&materials.contains(material(before)))||(!after.isEmpty()&&materials.contains(material(after))))return false;
-        if(category.equals("entities")&&entities.contains(material(target)))return false;
+        if((category.equals("entities")||action.equals("entity_death_evidence"))&&entities.contains(material(target)))return false;
         try{
             AuditRecord r=newRecord(actor,l,action,target,before,after,detail,repairable);
             boolean accepted=journal.offer(r);
@@ -223,6 +230,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     }
 
     @Override public void onDisable(){
+        if(skriptRegistration!=null)try{skriptRegistration.close();}catch(Exception|LinkageError e){getLogger().warning("Skript syntax cleanup failed: "+e.getClass().getSimpleName());}
         if(edits!=null)edits.close();
         operational=false;
         getServer().getServicesManager().unregisterAll(this);
@@ -266,21 +274,23 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     }
     private long retentionCutoff(){return System.currentTimeMillis()-retentionDays*86_400_000L;}
     boolean allowed(Material m){return m.isAir()||Set.of("STONE","COBBLESTONE","DIRT","GRASS_BLOCK","NETHERRACK","DEEPSLATE","ANDESITE","DIORITE","GRANITE").contains(m.name())&&repairMaterials.contains(normal(m.name()));}
+    String message(String key,Object... args){return messages==null?Messages.fallback(key,args):messages.get(key,args);}
+    void tell(CommandSender sender,String key,Object... args){if(messages==null)sender.sendMessage(Messages.fallback(key,args));else sender.sendMessage(messages.component(key,args));}
     private boolean permit(CommandSender s,String permission){
         if(s.hasPermission("artprotect.admin")||s.hasPermission("artprotect."+permission))return true;
-        s.sendMessage("ArtProtect: permission denied.");return false;
+        tell(s,"permission-denied");return false;
     }
     void sync(Runnable r){if(isEnabled())Bukkit.getScheduler().runTask(this,r);}
-    private void error(CommandSender sender){sender.sendMessage("ArtProtect: lookup failed or journal busy.");}
+    private void error(CommandSender sender){tell(sender,"lookup-failed");}
     private void error(CommandSender sender,Throwable failure){
         Throwable cause=failure instanceof CompletionException&&failure.getCause()!=null?failure.getCause():failure;
-        if(cause instanceof ItemFilter.ScanLimit)sender.sendMessage("ArtProtect: item search limit reached; narrow t:, u:, a: or r:.");
+        if(cause instanceof ItemFilter.ScanLimit)tell(sender,"item-scan-limit");
         else error(sender);
     }
     private void show(CommandSender sender,List<AuditRecord> records){
-        if(records.isEmpty()){sender.sendMessage("ArtProtect: no matching records.");return;}
+        if(records.isEmpty()){tell(sender,"no-records");return;}
         for(AuditRecord r:records){
-            String where=Set.of("worldedit_session","fawe_session","worldedit_capture_limit").contains(r.action())?" (location not recorded)":"/"+r.worldName()+" "+r.x()+","+r.y()+","+r.z();
+            String where=Set.of("worldedit_session","fawe_session","worldedit_capture_limit").contains(r.action())?message("location-unknown"):"/"+r.worldName()+" "+r.x()+","+r.y()+","+r.z();
             sender.sendMessage("["+java.time.Instant.ofEpochMilli(r.time())+"] "+r.actor()+" "+r.action()+" "+r.target()+" @ "+r.node()+where+" #"+r.id());
         }
     }
@@ -301,19 +311,19 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
 
     @Override public boolean onCommand(CommandSender sender,Command command,String label,String[] args){
         String sub=args.length==0?"help":normal(args[0]);
-        if(!operational&&!Set.of("help","stats","status").contains(sub)){sender.sendMessage("ArtProtect: journal not ready.");return true;}
+        if(!operational&&!Set.of("help","stats","status").contains(sub)){tell(sender,"not-ready");return true;}
         try{
             switch(sub){
-                case "help"->sender.sendMessage("/ap lookup u:<player> t:<1h> r:<radius|#world|#global|#we> a:<action> i:<target> w:<world> p:<page> | item:<material> name:<text> lore:<text> ench:<key> qty:<1-64> | /ap inspect | /ap detail <uuid> | /ap stats db | /ap rollback <uuid> [confirm] | /ap plan u:<player> t:<1h> r:<radius> | /ap apply <token> | /ap markers | /ap network n:<server> | /ap export t:1h p:1 | /ap stats activity [24h] | /ap intents | /ap ack-intent <uuid> confirm | /ap retention");
+                case "help"->tell(sender,"help");
                 case "stats","status"->{
                     if(!permit(sender,"status"))return true;
-                    if(journal==null){sender.sendMessage("ArtProtect: journal unavailable.");return true;}
+                    if(journal==null){tell(sender,"journal-unavailable");return true;}
                     if(args.length>=2&&args[1].equalsIgnoreCase("activity")){
                         if(!permit(sender,"lookup"))return true;
                         long since=Math.max(0,System.currentTimeMillis()-(args.length==3?duration(args[2]):86_400_000L));
                         journal.activity(node,since).whenComplete((counts,failure)->sync(()->{
                             if(failure!=null){error(sender);return;}
-                            sender.sendMessage("ArtProtect: committed activity counts (top 50 action types)");
+                            tell(sender,"activity-title");
                             counts.forEach((action,count)->sender.sendMessage(action+": "+count));
                         }));
                         return true;
@@ -321,40 +331,40 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     Journal.Status status=journal.status();
                     sender.sendMessage("ArtProtect: ready="+status.ready()+", memoryPending="+status.memoryPending()+", mirrorHealthy="+status.mirrorHealthy()+", mirrorPending="+status.mirrorPending());
                     sender.sendMessage("lastLocalSave="+status.lastLocalSave()+", lastMirrorSave="+status.lastMirrorSave()+", failures="+status.failures()+", rejected="+status.rejected()+", captureErrors="+captureErrors.get());
-                    sender.sendMessage("recoveryFiles="+journal.recoveryFiles()+", recovered="+journal.recovered()+", unresolvedAtStartup="+journal.unresolvedAtStartup()+", repairBlocked="+repairBlocked+", untrackedEdit="+untrackedEdit);
+                    sender.sendMessage("recoveryFiles="+journal.recoveryFiles()+", recovered="+journal.recovered()+", unresolvedAtStartup="+journal.unresolvedAtStartup()+", repairBlocked="+repairBlocked+", untrackedEdit="+untrackedEdit+", preSpoolWaiting="+journal.preSpoolWaiting());
                 }
                 case "intents"->{
                     if(!permit(sender,"repair"))return true;
                     journal.unresolved().whenComplete((rows,failure)->sync(()->{
                         if(failure!=null){error(sender);return;}
-                        sender.sendMessage("Unresolved repair intents (up to 20; never replay automatically):");show(sender,rows);
+                        tell(sender,"intent-title");show(sender,rows);
                     }));
                 }
                 case "ack-intent"->{
                     if(!permit(sender,"admin"))return true;
                     if(args.length!=3||!args[2].equalsIgnoreCase("confirm"))throw new IllegalArgumentException("Usage: /ap ack-intent <uuid> confirm (only after manual world inspection)");
-                    if(journal.unresolvedAtStartup()==0){sender.sendMessage("No startup-blocking intent to acknowledge. Restart after inspecting a failed current-session repair.");return true;}
+                    if(journal.unresolvedAtStartup()==0){tell(sender,"no-startup-intent");return true;}
                     String id=UUID.fromString(args[1]).toString();
                     Actor operator=sender instanceof Player p?AuditListener.actor(p):Actor.natural("=console");
                     AuditRecord marker=newRecord(operator,null,"repair_ack","MANUAL_REVIEW","","","intent="+id,false);
                     journal.acknowledge(marker,id).whenComplete((remaining,failure)->sync(()->{
                         if(failure!=null){error(sender);return;}
-                        sender.sendMessage("Intent acknowledged without changing the world. Remaining unresolved: "+remaining);
+                        tell(sender,"intent-ack",remaining);
                     }));
                 }
                 case "retention"->{
                     if(!permit(sender,"admin"))return true;
-                    if(retentionDays==0){sender.sendMessage("Local retention disabled (storage.retention-days: 0).");return true;}
+                    if(retentionDays==0){tell(sender,"retention-disabled");return true;}
                     journal.retention(node,retentionCutoff(),false).whenComplete((count,failure)->sync(()->{
-                        if(failure!=null)error(sender);else sender.sendMessage("Local retention eligible records: "+count+"; automatic batches of up to 1000 per minute. MySQL and repair evidence are retained.");
+                        if(failure!=null)error(sender);else tell(sender,"retention-count",count);
                     }));
                 }
                 case "inspect","i"->{
                     if(!permit(sender,"inspect"))return true;
-                    if(!(sender instanceof Player p)){sender.sendMessage("Players only.");return true;}
+                    if(!(sender instanceof Player p)){tell(sender,"players-only");return true;}
                     boolean on=inspectors.add(p.getUniqueId());
                     if(!on)inspectors.remove(p.getUniqueId());
-                    p.sendMessage("ArtProtect inspect: "+(on?"on":"off"));
+                    tell(p,on?"inspect-on":"inspect-off");
                 }
                 case "lookup","l"->{
                     if(!permit(sender,"lookup"))return true;
@@ -367,18 +377,18 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     AuditQuery page=new AuditQuery(null,node,q.world(),q.actor(),q.action(),q.target(),q.since(),q.x(),q.y(),q.z(),q.radius(),200,q.offset()*20,q.evidence(),q.bounds(),q.itemFilter());
                     journal.export(page,getDataFolder().toPath().resolve("exports")).whenComplete((file,failure)->sync(()->{
                         if(failure!=null){error(sender,failure);return;}
-                        sender.sendMessage("ArtProtect: export saved to exports/"+file.getFileName());
+                        tell(sender,"export-saved",file.getFileName());
                     }));
                 }
                 case "network"->{
                     if(!permit(sender,"network"))return true;
                     AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),true);
-                    sender.sendMessage("ArtProtect: committed MySQL mirror records only; recent local records may be absent.");
+                    tell(sender,"network-notice");
                     journal.networkLookup(q).whenComplete((rows,failure)->sync(()->{if(failure!=null)error(sender,failure);else show(sender,rows);}));
                 }
                 case "plan"->{
                     if(!permit(sender,"repair"))return true;
-                    if(!(sender instanceof Player p)){sender.sendMessage("Players only.");return true;}
+                    if(!(sender instanceof Player p)){tell(sender,"players-only");return true;}
                     AuditQuery q=parseQuery(sender,Arrays.copyOfRange(args,1,args.length),false);
                     if((q.x()==null&&q.bounds()==null)||q.radius()>64||q.actor()==null||q.offset()!=0||q.since()<System.currentTimeMillis()-86_400_000L-1000L)
                         throw new IllegalArgumentException("Plan requires u:<player>, r:0..64 or #we, time <= 24h and page 1");
@@ -402,23 +412,23 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                         show(sender,rows);
                         if(!rows.isEmpty()){
                             AuditRecord r=rows.getFirst();
-                            sender.sendMessage("Before: "+r.before()+" | After: "+r.after());
+                            tell(sender,"detail-state",r.before(),r.after());
                             String d=r.detail();sender.sendMessage(d.substring(0,Math.min(2000,d.length())));
-                            if(d.length()>2000)sender.sendMessage("Detail truncated; full evidence remains in the journal.");
+                            if(d.length()>2000)tell(sender,"detail-truncated");
                         }
                     }));
                 }
                 case "rollback","undo","restore"->{
                     if(!permit(sender,"repair"))return true;
-                    if(!(sender instanceof Player p)){sender.sendMessage("Players only.");return true;}
+                    if(!(sender instanceof Player p)){tell(sender,"players-only");return true;}
                     if(args.length<2||args.length>3||(args.length==3&&!args[2].equalsIgnoreCase("confirm")))throw new IllegalArgumentException("Usage: /ap "+sub+" <uuid> [confirm]");
                     AuditQuery q=byId(args[1]);
                     if(args.length==3)repairs.apply(p,null,q.id());
                     else repairs.preview(p,q,q.id(),!sub.equals("rollback"));
                 }
-                default->sender.sendMessage("ArtProtect: unknown command. Use /ap help.");
+                default->tell(sender,"unknown-command");
             }
-        }catch(IllegalArgumentException e){sender.sendMessage("ArtProtect: "+e.getMessage());}
+        }catch(IllegalArgumentException e){tell(sender,"invalid-input",e.getMessage());}
         return true;
     }
 
