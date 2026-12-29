@@ -1,4 +1,4 @@
-# ArtProtect API — 0.8.0-dev
+# ArtProtect API — 0.9.0-dev
 
 Use the ArtProtect artifact as a provided dependency and declare the dependency in your plugin metadata. Obtain the registered service after ArtProtect finishes journal initialization. `lookup`, `lookupNetwork`, `record` and `recordDurable` remain available. All repair APIs are restricted to the existing experimental repair engine.
 
@@ -16,3 +16,5 @@ Call `previewRepair(operatorUuid, recordId)` on the Paper main thread. It return
 ## Skript command wrapper
 
 Copy `examples/ArtProtect.sk` to `plugins/Skript/scripts/` and run `/sk reload ArtProtect`. `/apdiamondcheck` looks for diamond stacks recorded during the past hour. `/aprepairpreview <record UUID>` requests the normal rollback preview, never confirms it. Use the normal `/ap apply <token>` command only after verifying the preview. The example is based on the supplied Skript 2.16.2 syntax; in-server parser/reload verification remains necessary. No skript-reflect dependency or native addon syntax is assumed.
+
+WorldEdit/FAWE session, WorldEdit block and CraftEngine evidence is lookup-only. Editor session records have no spatial location; query with global scope and inspect the world/session ID in the detail. A detected edit session or failed editor hook setup with repair enabled blocks the repair API as well as commands until restart.

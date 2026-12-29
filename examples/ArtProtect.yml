@@ -30,6 +30,8 @@ logs:
   custom-content: true
   shop: true
   teleport-suspicion: false
+  # Observe edit session creation; not proof of a committed edit. / 편집 세션 관측.
+  worldedit: false
 exclusions:
   worlds: []
   actors: []
@@ -57,3 +59,7 @@ economy:
 teleport-suspicion:
   window-seconds: 30
   radius: 8
+
+worldedit:
+  # Experimental synchronous WorldEdit only, never FAWE. / 동기 WorldEdit만 실험적으로 관측.
+  block-observation: false

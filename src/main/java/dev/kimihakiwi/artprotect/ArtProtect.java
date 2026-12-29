@@ -22,6 +22,9 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private ArtProtectAPI api;
     private RepairEngine repairs;
     private VaultMonitor vault;
+    private EditAuditBridge edits;
+    private boolean editBlockObservation;
+    private volatile boolean untrackedEdit;
     private TeleportWatch teleportWatch;
     private boolean vaultPolling;
     private int vaultTicks,vaultBatch,teleportSeconds,teleportRadius;
@@ -64,7 +67,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                 remote=new Journal.Remote("jdbc:mysql://"+host+":"+bounded("database.mysql.port",1,65535)+"/"+database+"?sslMode="+ssl,user,password);
             }
             Set<String> g=new HashSet<>();
-            for(String key:List.of("blocks","natural","chat","commands","sessions","player-actions","entities","item-actions","containers","automatic-transfer","inventory-snapshot","economy","custom-content","shop","teleport-suspicion")){
+            for(String key:List.of("blocks","natural","chat","commands","sessions","player-actions","entities","item-actions","containers","automatic-transfer","inventory-snapshot","economy","custom-content","shop","teleport-suspicion","worldedit")){
                 if(flag("logs."+key))g.add(key);
             }
             groups=Set.copyOf(g);
@@ -78,6 +81,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
             regroupRepairEnabled=flag("repair.container-regroup");
             playerLayoutEnabled=flag("repair.player-layout");
             frameRotationEnabled=flag("repair.frame-rotation");
+            editBlockObservation=flag("worldedit.block-observation");
             retentionDays=bounded("storage.retention-days",0,3650);
             journal=new Journal(getDataFolder().toPath().resolve("journal.db"),remote,bounded("storage.max-pending",256,65536),
                 bounded("storage.batch-size",16,2048),bounded("storage.flush-ms",50,5000),bounded("storage.mirror-ms",1000,60000),getLogger());
@@ -106,6 +110,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     getServer().getPluginManager().registerEvents(teleportWatch,this);
                 }
                 new OptionalHooks(this,api).register();
+                edits=new EditAuditBridge(this);edits.register();
                 if(vaultPolling&&enabled("economy")){vault=new VaultMonitor(this,api,vaultBatch);vault.start(vaultTicks);}
                 getServer().getServicesManager().register(ArtProtectAPI.class,api,this,ServicePriority.Normal);
                 getLogger().info("ArtProtect audit journal ready. Paper "+Bukkit.getMinecraftVersion()+".");
@@ -218,6 +223,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     }
 
     @Override public void onDisable(){
+        if(edits!=null)edits.close();
         operational=false;
         getServer().getServicesManager().unregisterAll(this);
         inspectors.clear();latest.clear();subjectLatest.clear();predecessors.clear();if(repairs!=null)repairs.clear();
@@ -228,7 +234,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     void invalidate(Location l){remember(l,"unverified");}
     boolean readyForRepair(){
         Journal.Status s=journal.status();
-        return operational&&repairEnabled&&!repairBlocked&&journal.unresolvedAtStartup()==0&&s.ready()&&s.rejected()==0&&s.failures()==0&&captureErrors.get()==0
+        return operational&&repairEnabled&&!repairBlocked&&!untrackedEdit&&journal.unresolvedAtStartup()==0&&s.ready()&&s.rejected()==0&&s.failures()==0&&captureErrors.get()==0
             &&groups.contains("blocks")&&groups.contains("natural")&&worlds.isEmpty()&&actors.isEmpty()&&materials.isEmpty()&&actions.isEmpty();
     }
     String latestRecord(Location l){return latest.get(OriginTracker.Key.of(l));}
@@ -250,6 +256,14 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     boolean frameRotationEnabled(){return frameRotationEnabled&&entities.isEmpty();}
     boolean tileRepairEnabled(){return tileRepairEnabled;}
     void blockRepairs(){repairBlocked=true;}
+    boolean editBlockObservation(){return editBlockObservation;}
+    void markUntrackedEdit(){if(repairEnabled)untrackedEdit=true;}
+    void logEditSession(Actor actor,String world,String action,String target,String detail){
+        World loaded=Bukkit.getWorld(world);
+        if(worlds.contains(normal(world))||(loaded!=null&&worlds.contains(loaded.getUID().toString())))return;
+        // Session positions are unknown: no fictitious world coordinate. / 세션 좌표 없음.
+        log("worldedit",actor,null,action,target,"","",detail,false);
+    }
     private long retentionCutoff(){return System.currentTimeMillis()-retentionDays*86_400_000L;}
     boolean allowed(Material m){return m.isAir()||Set.of("STONE","COBBLESTONE","DIRT","GRASS_BLOCK","NETHERRACK","DEEPSLATE","ANDESITE","DIORITE","GRANITE").contains(m.name())&&repairMaterials.contains(normal(m.name()));}
     private boolean permit(CommandSender s,String permission){
@@ -266,7 +280,8 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
     private void show(CommandSender sender,List<AuditRecord> records){
         if(records.isEmpty()){sender.sendMessage("ArtProtect: no matching records.");return;}
         for(AuditRecord r:records){
-            sender.sendMessage("["+java.time.Instant.ofEpochMilli(r.time())+"] "+r.actor()+" "+r.action()+" "+r.target()+" @ "+r.node()+"/"+r.worldName()+" "+r.x()+","+r.y()+","+r.z()+" #"+r.id());
+            String where=Set.of("worldedit_session","fawe_session","worldedit_capture_limit").contains(r.action())?" (location not recorded)":"/"+r.worldName()+" "+r.x()+","+r.y()+","+r.z();
+            sender.sendMessage("["+java.time.Instant.ofEpochMilli(r.time())+"] "+r.actor()+" "+r.action()+" "+r.target()+" @ "+r.node()+where+" #"+r.id());
         }
     }
 
@@ -306,7 +321,7 @@ public final class ArtProtect extends JavaPlugin implements Listener,TabExecutor
                     Journal.Status status=journal.status();
                     sender.sendMessage("ArtProtect: ready="+status.ready()+", memoryPending="+status.memoryPending()+", mirrorHealthy="+status.mirrorHealthy()+", mirrorPending="+status.mirrorPending());
                     sender.sendMessage("lastLocalSave="+status.lastLocalSave()+", lastMirrorSave="+status.lastMirrorSave()+", failures="+status.failures()+", rejected="+status.rejected()+", captureErrors="+captureErrors.get());
-                    sender.sendMessage("recoveryFiles="+journal.recoveryFiles()+", recovered="+journal.recovered()+", unresolvedAtStartup="+journal.unresolvedAtStartup()+", repairBlocked="+repairBlocked);
+                    sender.sendMessage("recoveryFiles="+journal.recoveryFiles()+", recovered="+journal.recovered()+", unresolvedAtStartup="+journal.unresolvedAtStartup()+", repairBlocked="+repairBlocked+", untrackedEdit="+untrackedEdit);
                 }
                 case "intents"->{
                     if(!permit(sender,"repair"))return true;

@@ -49,6 +49,27 @@ final class OptionalHooks implements Listener {
         };
     }
 
+    private Factory craftEngine(String action,boolean furniture){
+        return event->{
+            // All four events extend Bukkit PlayerEvent, including custom-block break.
+            // 네 이벤트 모두 Bukkit PlayerEvent 상속.
+            Method location=event.getMethod("location"),content=event.getMethod(furniture?"furniture":"customBlock");
+            Method id=content.getReturnType().getMethod("id"),uuid=furniture?content.getReturnType().getMethod("uuid"):null;
+            return value->{
+                if(!plugin.enabled("custom-content"))return;
+                if(value.isAsynchronous()){plugin.captureFailure(new IllegalStateException("Async CraftEngine event"));return;}
+                Location where=(Location)location.invoke(value);
+                if(where==null||where.getWorld()==null)return;
+                Object object=content.invoke(value);
+                if(object==null)return;
+                Player player=((org.bukkit.event.player.PlayerEvent)value).getPlayer();
+                plugin.invalidate(where);
+                plugin.log("custom-content",AuditListener.actor(player),where,action,String.valueOf(id.invoke(object)),"","",
+                    "provider=CraftEngine\nevent_observed=true"+(furniture?"\nfurniture_uuid="+uuid.invoke(object):""),false);
+            };
+        };
+    }
+
     void register(){
         if(plugin.teleportWatch()!=null){
             bind("Essentials","net.essentialsx.api.v2.events.TeleportRequestResponseEvent",event->{
@@ -83,6 +104,11 @@ final class OptionalHooks implements Listener {
         bind("ItemsAdder",i+"CustomBlockBreakEvent",custom("itemsadder_block_break","getBlock",false));
         bind("ItemsAdder",i+"FurniturePlaceSuccessEvent",custom("itemsadder_furniture_place","getBukkitEntity",false));
         bind("ItemsAdder",i+"FurnitureBreakEvent",custom("itemsadder_furniture_break","getBukkitEntity",false));
+        String ce="net.momirealms.craftengine.bukkit.api.event.";
+        bind("CraftEngine",ce+"CustomBlockPlaceEvent",craftEngine("craftengine_block_place",false));
+        bind("CraftEngine",ce+"CustomBlockBreakEvent",craftEngine("craftengine_block_break",false));
+        bind("CraftEngine",ce+"FurniturePlaceEvent",craftEngine("craftengine_furniture_place",true));
+        bind("CraftEngine",ce+"FurnitureBreakEvent",craftEngine("craftengine_furniture_break",true));
         bind("ExcellentEconomy","su.nightexpress.excellenteconomy.api.event.ChangeBalanceEvent",event->{
             Method user=event.getMethod("getUser"),currency=event.getMethod("getCurrency"),before=event.getMethod("getOldAmount"),after=event.getMethod("getNewAmount");
             Method uuid=user.getReturnType().getMethod("getId"),name=user.getReturnType().getMethod("getName"),currencyId=currency.getReturnType().getMethod("getId");
